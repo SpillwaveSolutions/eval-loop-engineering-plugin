@@ -65,7 +65,18 @@ class EventStore:
         self.events: list[dict[str, Any]] = []
 
         if self.events_path.exists():
-            self.events = read_events(self.events_path)
+            events, truncate_offset, needs_trailing_newline = _scan_events_file(self.events_path)
+            if truncate_offset is not None:
+                with self.events_path.open("r+b") as wf:
+                    wf.truncate(truncate_offset)
+                    wf.flush()
+                    os.fsync(wf.fileno())
+            elif needs_trailing_newline:
+                with self.events_path.open("ab") as wf:
+                    wf.write(b"\n")
+                    wf.flush()
+                    os.fsync(wf.fileno())
+            self.events = events
             if self.events:
                 self.run_id = str(self.events[0]["run_id"])
                 self._next_seq = int(self.events[-1]["seq"]) + 1
@@ -99,11 +110,17 @@ class EventStore:
         return event
 
 
-def read_events(path: str | Path) -> list[dict[str, Any]]:
-    """Read all JSONL events from a file, truncating an incomplete trailing line without newline."""
-    events_path = Path(path)
+def _scan_events_file(
+    events_path: Path,
+) -> tuple[list[dict[str, Any]], int | None, bool]:
+    """Scan JSONL events without mutating the file.
+
+    Returns (events, truncate_offset, needs_trailing_newline).
+    """
     events: list[dict[str, Any]] = []
     truncate_offset: int | None = None
+    last_raw_ended_with_newline = True
+    saw_any_bytes = False
     with events_path.open("rb") as f:
         line_no = 0
         while True:
@@ -111,8 +128,10 @@ def read_events(path: str | Path) -> list[dict[str, Any]]:
             raw_bytes = f.readline()
             if not raw_bytes:
                 break
+            saw_any_bytes = True
             line_no += 1
             has_newline = raw_bytes.endswith(b"\n")
+            last_raw_ended_with_newline = has_newline
             try:
                 text = raw_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -135,11 +154,18 @@ def read_events(path: str | Path) -> list[dict[str, Any]]:
                     f"Invalid JSON on line {line_no} of {events_path}: {exc}"
                 ) from exc
             events.append(obj)
-    if truncate_offset is not None:
-        with events_path.open("r+b") as wf:
-            wf.truncate(truncate_offset)
-            wf.flush()
-            os.fsync(wf.fileno())
+    needs_trailing_newline = (
+        truncate_offset is None and saw_any_bytes and not last_raw_ended_with_newline
+    )
+    return events, truncate_offset, needs_trailing_newline
+
+
+def read_events(path: str | Path) -> list[dict[str, Any]]:
+    """Read all complete JSONL events from a file without modifying it.
+
+    An incomplete trailing line without a newline is skipped.
+    """
+    events, _, _ = _scan_events_file(Path(path))
     return events
 
 

@@ -198,7 +198,10 @@ class HarnessAdapter:
             val = self.spec["cost_bound_per_repeat"]
             if not is_finite_number(val) or float(val) < 0:
                 raise ValueError("cost_bound_per_repeat must be a non-negative finite number")
-            return float(val) * num_seeds
+            derived = float(val) * num_seeds
+            if not is_finite_number(derived):
+                raise ValueError("derived eval_cost_bound must be a finite number")
+            return derived
         return None
 
     def repeat_cost_bound(self, num_seeds: int = 1) -> float | None:

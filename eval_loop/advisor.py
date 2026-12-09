@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from .rules import canonical_json
+from .rules import MAX_EXCLUDE_PATTERNS, canonical_json
 
 
 class DeclarationError(Exception):
@@ -211,6 +211,11 @@ def _validate_advice_shape(data: Any, source: str) -> None:
                 if not isinstance(items, list):
                     raise DeclarationError(
                         f"Advice file {source} 'combination_plan.{dict_list_key}' must be a list of objects"
+                    )
+                if dict_list_key == "exclude" and len(items) > MAX_EXCLUDE_PATTERNS:
+                    raise DeclarationError(
+                        f"Advice file {source} 'combination_plan.exclude' cannot exceed "
+                        f"{MAX_EXCLUDE_PATTERNS} patterns (got {len(items)})"
                     )
                 for idx, item in enumerate(items):
                     if (

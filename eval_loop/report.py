@@ -103,12 +103,18 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
     combo_stop = loop_stops.get("combination", {})
     search_space_size = combo_stop.get("search_space_size")
     evaluated_tuples = combo_stop.get("evaluated_tuples")
-    if search_space_size == 0:
+    excluded_tuples = combo_stop.get("excluded_tuples", combo_start.get("excluded_tuples"))
+    effective_space = (
+        search_space_size - excluded_tuples
+        if search_space_size is not None and isinstance(excluded_tuples, int)
+        else search_space_size
+    )
+    if search_space_size == 0 or (effective_space is not None and effective_space <= 0):
         coverage_text = "nothing to search"
         coverage_ratio = None
-    elif search_space_size is not None and evaluated_tuples is not None:
-        coverage_ratio = evaluated_tuples / search_space_size
-        coverage_text = f"{evaluated_tuples}/{search_space_size} ({coverage_ratio:.1%})"
+    elif effective_space is not None and evaluated_tuples is not None:
+        coverage_ratio = evaluated_tuples / effective_space
+        coverage_text = f"{evaluated_tuples}/{effective_space} ({coverage_ratio:.1%})"
     else:
         coverage_ratio = None
         coverage_text = "not reached"
@@ -130,8 +136,15 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
     ]
     if holdout_open:
         scope = holdout_open.get("history_scope", "local shared history file")
+        if isinstance(scope, dict):
+            scope_text = (
+                f"{scope.get('scope', 'local shared history file')} "
+                f"(lock={scope.get('lock', 'unknown')})"
+            )
+        else:
+            scope_text = str(scope)
         limitations.append(
-            f"Holdout prior-use check scope: {scope}. Independent or missing histories cannot establish first use."
+            f"Holdout prior-use check scope: {scope_text}. Independent or missing histories cannot establish first use."
         )
     if validation.get("prior_use_status") == "previously_seen":
         limitations.append(

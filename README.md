@@ -302,16 +302,17 @@ Fields in `combination_plan`:
 
 - `reason` (required): non-empty string explaining the plan. A missing or empty `reason` or wrong JSON shape fails with exit code 2 (`DeclarationError`).
 - `levers` (optional): list of lever names to combine. May include a lever that the 25% default rule dropped, as long as the lever has at least one eligible setting.
-- `exclude` (optional): list of partial or full lever-to-value objects. Any tuple matching all key/value pairs of an entry is skipped lazily.
+- `exclude` (optional): list of up to 64 partial or full lever-to-value objects. Any tuple matching all key/value pairs of an entry is skipped lazily. Exceeding 64 patterns fails with exit code 2 (`DeclarationError`).
 - `order` (optional): list of tuples to try first, in order; remaining non-excluded tuples follow the default gain-sum order without duplicates.
 
 Hard limits remain in the controller:
 
 - Every combination tuple uses only shortlisted (measured, eligible, or baseline) values, and every included lever must have at least one eligible setting.
-- Unknown levers, levers with no eligible setting, and values not in a lever's shortlist are declined and recorded with reasons in `combination_plan`; valid parts still apply and invalid advice never stops the run.
+- Unknown levers, levers with no eligible setting, and values not in a lever's shortlist are declined and recorded with reasons in `combination_plan`; valid parts still apply and invalid advice never stops the run. If every named lever is declined, the fallback to the default lever set is recorded in `declined`.
+- Once combination search starts (`loop_start` or any combination reservation), the effective plan is fixed and any new `combination_plan` supplied on resume is declined with reason `"combination search already started"`.
 - `combination_cap`, `max_total_trials`, `cost_ceiling`, freeze before holdout, and single holdout validation remain enforced.
 - Combination-loop replans after misses may use any lever in the active plan's lever set (agent or default).
-- Excluded tuples are not evaluated; `combination_plan`, `loop_start`, and `loop_stop` record both `search_space_size` for the chosen levers and `excluded_tuples`.
+- Excluded tuples are not evaluated; `combination_plan`, `loop_start`, and `loop_stop` record both `search_space_size` for the chosen levers and `excluded_tuples` (or `null` with a reason if exact inclusion-exclusion exceeds the work bound). Coverage divides by `search_space_size - excluded_tuples` when that difference is positive.
 
 ### Unavailable mode
 

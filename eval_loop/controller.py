@@ -576,14 +576,20 @@ class EvalLoopController:
         """Return (seen_by_other_run, seen_by_this_run) for holdout_digest."""
         seen_by_other = False
         seen_by_self = False
-        for line in f:
+        for line_no, line in enumerate(f, start=1):
             s = line.strip()
             if not s:
                 continue
             try:
                 rec = json.loads(s)
-            except json.JSONDecodeError:
-                continue
+            except json.JSONDecodeError as exc:
+                raise HoldoutIntegrityError(
+                    f"Corrupt holdout history entry on line {line_no}: {exc}"
+                ) from exc
+            if not isinstance(rec, dict):
+                raise HoldoutIntegrityError(
+                    f"Corrupt holdout history entry on line {line_no}: expected JSON object"
+                )
             if rec.get("holdout_digest") != holdout_digest:
                 continue
             if rec.get("run_id") == self.store.run_id:
@@ -599,6 +605,12 @@ class EvalLoopController:
     ) -> tuple[bool, Path]:
         """Atomically check prior use (ignoring this run) and record this run under flock."""
         hpath = self._history_path()
+        _validate_holdout_history_path(
+            hpath,
+            self.decl.tuning_dataset_path,
+            self.decl.holdout_dataset_path,
+            run_dir=self.run_dir,
+        )
         hpath.parent.mkdir(parents=True, exist_ok=True)
         with hpath.open("a+", encoding="utf-8") as f:
             if fcntl is not None:
@@ -680,6 +692,11 @@ class EvalLoopController:
                     total_charged = accumulated_cost + exc.charged_cost
                 elif self.repeat_cost_bound is not None:
                     total_charged = accumulated_cost + self.repeat_cost_bound
+                    if self.eval_cost_bound is not None:
+                        total_charged = min(
+                            total_charged,
+                            max(accumulated_cost, self.eval_cost_bound),
+                        )
                 elif self.eval_cost_bound is not None:
                     total_charged = max(accumulated_cost, self.eval_cost_bound)
                 else:
@@ -828,6 +845,12 @@ class EvalLoopController:
             if et == "declaration":
                 if self.decl.holdout_history_path is None and ev.get("holdout_history_path"):
                     self._recorded_history_path = str(ev["holdout_history_path"])
+                    _validate_holdout_history_path(
+                        self._history_path(),
+                        self.decl.tuning_dataset_path,
+                        self.decl.holdout_dataset_path,
+                        run_dir=self.run_dir,
+                    )
                 current_fields = self._current_declaration_fields()
                 recorded_fields = {k: ev.get(k) for k in _DECLARATION_DIGEST_KEYS}
                 if "holdout_history_path" not in ev:
@@ -886,6 +909,7 @@ class EvalLoopController:
                 self._total_trials_used = max(self._total_trials_used, g_ord)
                 lid = ev["loop_id"]
                 ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
+                ls["has_reservation"] = True
                 ls["trials_used"] = max(ls["trials_used"], int(ev["trial_ordinal"]))
                 if "candidate_value" in ev:
                     ls["tried_keys"].add(canonical_json(ev["candidate_value"]))
@@ -952,7 +976,8 @@ class EvalLoopController:
             elif et == "combination_checkpoint":
                 state["combination_checkpoint"] = ev
             elif et == "combination_plan":
-                state["combination_plan"] = ev
+                if state["combination_plan"] is None:
+                    state["combination_plan"] = ev
             elif et == "loop_start":
                 lid = ev["loop_id"]
                 ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
@@ -1008,6 +1033,7 @@ class EvalLoopController:
             "queue_override": None,
             "measured_count": 0,
             "started": False,
+            "has_reservation": False,
         }
 
     def run(self, *, stop_at: str | None = None) -> dict[str, Any]:
@@ -1234,7 +1260,12 @@ class EvalLoopController:
 
         # 4b. Optional checkpoint before combination search
         if stop_at == "combination-plan":
-            combo_started = state["loop_states"].get("combination", {}).get("started", False)
+            combo_ls = state["loop_states"].get("combination", {})
+            combo_started = (
+                bool(combo_ls.get("started"))
+                or bool(combo_ls.get("has_reservation"))
+                or combo_ls.get("trials_used", 0) > 0
+            )
             if (
                 "combination" not in state["completed_loops"]
                 and not combo_started
@@ -1346,6 +1377,11 @@ class EvalLoopController:
                     prior_use_status = "previously_seen" if previously_seen else "fresh"
 
                     self._holdout_opened = True
+                    history_scope: Any = (
+                        f"shared history file ({hpath.name})"
+                        if fcntl is not None
+                        else {"scope": f"shared history file ({hpath.name})", "lock": "none"}
+                    )
                     holdout_open_ev = self.store.append(
                         "holdout_open",
                         {
@@ -1354,7 +1390,7 @@ class EvalLoopController:
                             "case_count": self._holdout_case_count,
                             "prior_use_status": prior_use_status,
                             "history_path": str(hpath),
-                            "history_scope": f"shared history file ({hpath.name})",
+                            "history_scope": history_scope,
                             "scorer_revision": self.decl.scorer_revision,
                             "harness_revision": self.decl.harness_revision,
                             "seeds": self.decl.seeds,
@@ -1888,6 +1924,15 @@ class EvalLoopController:
             },
         )
 
+    @staticmethod
+    def _advice_plan_payload(plan_adv: Any) -> dict[str, Any]:
+        return {
+            "reason": plan_adv.reason,
+            "levers": plan_adv.levers,
+            "exclude": plan_adv.exclude,
+            "order": plan_adv.order,
+        }
+
     def _resolve_combination_plan(
         self,
         shortlists: dict[str, list[ShortlistEntry]],
@@ -1895,6 +1940,7 @@ class EvalLoopController:
         *,
         existing_plan: dict[str, Any] | None,
         has_checkpoint: bool,
+        combo_started: bool = False,
     ) -> dict[str, Any]:
         """Resolve the active combination plan (agent or default) and emit combination_plan if needed."""
         summary = self._compute_default_combination_summary(shortlists, baseline)
@@ -1902,6 +1948,7 @@ class EvalLoopController:
         default_included_levers: list[str] = summary["default_included_levers"]
         default_plan: dict[str, Any] = summary["default_plan"]
         baseline_key = canonical_json(self.decl.baseline_config)
+        excluded_too_expensive_reason = "exact exclusion count exceeded work bound"
 
         if existing_plan is not None:
             chosen_levers = list(existing_plan.get("levers", default_included_levers))
@@ -1918,13 +1965,50 @@ class EvalLoopController:
             search_space_size = count_combination_search_space(
                 shortlists, chosen_levers, self.decl.baseline_config
             )
-            excluded_count = (
+            excluded_count: int | None = (
                 count_excluded_combination_tuples(
                     shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
                 )
                 if applied_excludes
                 else 0
             )
+            excluded_reason: str | None = (
+                excluded_too_expensive_reason if excluded_count is None else None
+            )
+
+            plan_adv = self.advisor.get_combination_plan()
+            if combo_started and plan_adv is not None:
+                adv_payload = self._advice_plan_payload(plan_adv)
+                adv_digest = sha256_canonical(adv_payload)
+                same_as_existing = (
+                    existing_plan.get("source") == "agent"
+                    and existing_plan.get("plan_digest") == adv_digest
+                )
+                if not same_as_existing:
+                    declined_payload: dict[str, Any] = {
+                        "source": existing_plan.get("source", "default"),
+                        "reason": existing_plan.get("reason"),
+                        "levers": list(chosen_levers),
+                        "exclude": applied_excludes,
+                        "order": [dict(c.config) for c in explicit_order_cands],
+                        "declined": [
+                            {
+                                "part": "combination_plan",
+                                "item": adv_payload,
+                                "reason": "combination search already started",
+                            }
+                        ],
+                        "search_space_size": search_space_size,
+                        "excluded_tuples": excluded_count,
+                        "default_plan": default_plan,
+                    }
+                    if existing_plan.get("plan_digest") is not None:
+                        declined_payload["plan_digest"] = existing_plan["plan_digest"]
+                    if excluded_count is None:
+                        declined_payload["search_space_excluded"] = None
+                        declined_payload["excluded_tuples_reason"] = excluded_reason
+                    self.store.append("combination_plan", declined_payload)
+
             return {
                 "summary": summary,
                 "lever_names": chosen_levers,
@@ -1932,10 +2016,52 @@ class EvalLoopController:
                 "explicit_order_cands": explicit_order_cands,
                 "search_space_size": search_space_size,
                 "excluded_count": excluded_count,
+                "excluded_reason": excluded_reason,
                 "plan_active": True,
             }
 
+        if combo_started:
+            chosen_levers = list(default_included_levers)
+            applied_excludes = []
+            explicit_order_cands = []
+            search_space_size = count_combination_search_space(
+                shortlists, chosen_levers, self.decl.baseline_config
+            )
+            plan_adv = self.advisor.get_combination_plan()
+            if plan_adv is not None:
+                self.store.append(
+                    "combination_plan",
+                    {
+                        "source": "default",
+                        "reason": None,
+                        "levers": list(chosen_levers),
+                        "exclude": [],
+                        "order": [],
+                        "declined": [
+                            {
+                                "part": "combination_plan",
+                                "item": self._advice_plan_payload(plan_adv),
+                                "reason": "combination search already started",
+                            }
+                        ],
+                        "search_space_size": search_space_size,
+                        "excluded_tuples": 0,
+                        "default_plan": default_plan,
+                    },
+                )
+            return {
+                "summary": summary,
+                "lever_names": chosen_levers,
+                "applied_excludes": applied_excludes,
+                "explicit_order_cands": explicit_order_cands,
+                "search_space_size": search_space_size,
+                "excluded_count": 0,
+                "excluded_reason": None,
+                "plan_active": False,
+            }
+
         plan_adv = self.advisor.get_combination_plan()
+        plan_digest: str | None = None
         if plan_adv is None:
             chosen_levers = list(default_included_levers)
             applied_excludes = []
@@ -1947,6 +2073,7 @@ class EvalLoopController:
         else:
             source = "agent"
             plan_reason = plan_adv.reason
+            plan_digest = sha256_canonical(self._advice_plan_payload(plan_adv))
             emit_plan = True
             declined_parts = []
             all_lever_set = set(all_lever_names)
@@ -1988,7 +2115,20 @@ class EvalLoopController:
                     if lname not in seen_levers:
                         seen_levers.add(lname)
                         valid_levers.append(lname)
-                chosen_levers = valid_levers if valid_levers else list(default_included_levers)
+                if valid_levers:
+                    chosen_levers = valid_levers
+                else:
+                    chosen_levers = list(default_included_levers)
+                    declined_parts.append(
+                        {
+                            "part": "levers",
+                            "item": list(plan_adv.levers),
+                            "reason": (
+                                "All named levers in combination_plan were declined; "
+                                f"falling back to default lever set {default_included_levers}"
+                            ),
+                        }
+                    )
 
             applied_excludes = []
             for pat in plan_adv.exclude or []:
@@ -2089,22 +2229,26 @@ class EvalLoopController:
             if applied_excludes
             else 0
         )
+        excluded_reason = excluded_too_expensive_reason if excluded_count is None else None
 
         if emit_plan:
-            self.store.append(
-                "combination_plan",
-                {
-                    "source": source,
-                    "reason": plan_reason,
-                    "levers": list(chosen_levers),
-                    "exclude": applied_excludes,
-                    "order": [dict(c.config) for c in explicit_order_cands],
-                    "declined": declined_parts,
-                    "search_space_size": search_space_size,
-                    "excluded_tuples": excluded_count,
-                    "default_plan": default_plan,
-                },
-            )
+            plan_payload: dict[str, Any] = {
+                "source": source,
+                "reason": plan_reason,
+                "levers": list(chosen_levers),
+                "exclude": applied_excludes,
+                "order": [dict(c.config) for c in explicit_order_cands],
+                "declined": declined_parts,
+                "search_space_size": search_space_size,
+                "excluded_tuples": excluded_count,
+                "default_plan": default_plan,
+            }
+            if plan_digest is not None:
+                plan_payload["plan_digest"] = plan_digest
+            if excluded_count is None:
+                plan_payload["search_space_excluded"] = None
+                plan_payload["excluded_tuples_reason"] = excluded_reason
+            self.store.append("combination_plan", plan_payload)
 
         return {
             "summary": summary,
@@ -2113,6 +2257,7 @@ class EvalLoopController:
             "explicit_order_cands": explicit_order_cands,
             "search_space_size": search_space_size,
             "excluded_count": excluded_count,
+            "excluded_reason": excluded_reason,
             "plan_active": emit_plan,
         }
 
@@ -2126,11 +2271,17 @@ class EvalLoopController:
         has_checkpoint: bool = False,
     ) -> Measurement:
         loop_id = "combination"
+        combo_started = (
+            bool(ls.get("started"))
+            or bool(ls.get("has_reservation"))
+            or ls.get("trials_used", 0) > 0
+        )
         resolved = self._resolve_combination_plan(
             shortlists,
             baseline,
             existing_plan=existing_plan,
             has_checkpoint=has_checkpoint,
+            combo_started=combo_started,
         )
         summary = resolved["summary"]
         max_influence = summary["max_influence"]
@@ -2139,7 +2290,8 @@ class EvalLoopController:
         applied_excludes: list[dict[str, Any]] = resolved["applied_excludes"]
         explicit_order_cands: list[CombinationCandidate] = resolved["explicit_order_cands"]
         search_space_size: int = resolved["search_space_size"]
-        excluded_count: int = resolved["excluded_count"]
+        excluded_count: int | None = resolved["excluded_count"]
+        excluded_reason: str | None = resolved["excluded_reason"]
         plan_active: bool = resolved["plan_active"]
         baseline_key = canonical_json(self.decl.baseline_config)
 
@@ -2164,6 +2316,9 @@ class EvalLoopController:
             }
             if plan_active:
                 start_payload["excluded_tuples"] = excluded_count
+                if excluded_count is None:
+                    start_payload["search_space_excluded"] = None
+                    start_payload["excluded_tuples_reason"] = excluded_reason
             self.store.append("loop_start", start_payload)
 
         trials_used: int = ls["trials_used"]
@@ -2188,6 +2343,9 @@ class EvalLoopController:
             }
             if plan_active:
                 stop_payload["excluded_tuples"] = excluded_count
+                if excluded_count is None:
+                    stop_payload["search_space_excluded"] = None
+                    stop_payload["excluded_tuples_reason"] = excluded_reason
             self.store.append("loop_stop", stop_payload)
             return baseline
 
@@ -2453,7 +2611,14 @@ class EvalLoopController:
                     stop_reason = "exhausted"
                     break
 
-        coverage = measured_count / search_space_size if search_space_size > 0 else None
+        effective_search_space = (
+            search_space_size - excluded_count
+            if excluded_count is not None
+            else search_space_size
+        )
+        coverage = (
+            measured_count / effective_search_space if effective_search_space > 0 else None
+        )
         final_stop_payload: dict[str, Any] = {
             "loop_id": loop_id,
             "loop_kind": "combination",
@@ -2468,6 +2633,9 @@ class EvalLoopController:
         }
         if plan_active:
             final_stop_payload["excluded_tuples"] = excluded_count
+            if excluded_count is None:
+                final_stop_payload["search_space_excluded"] = None
+                final_stop_payload["excluded_tuples_reason"] = excluded_reason
         self.store.append("loop_stop", final_stop_payload)
         return incumbent
 

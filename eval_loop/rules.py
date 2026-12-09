@@ -9,6 +9,10 @@ from dataclasses import dataclass
 from typing import Any, Iterator
 
 
+MAX_EXCLUDE_PATTERNS = 64
+MAX_EXCLUSION_COUNT_STEPS = 10000
+
+
 def canonical_json(obj: Any) -> str:
     """Return a deterministic compact JSON string for hashing and keys."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -18,7 +22,10 @@ def is_finite_number(value: Any) -> bool:
     """Return True if value is an int or float (excluding bool) and finite."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return math.isfinite(value)
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def check_guardrails(
@@ -334,13 +341,13 @@ def select_influential_levers(
         ]
         return 0.0, decisions, []
 
-    threshold = min_influence_share * max_influence
     decisions = []
     included_names: list[str] = []
     for name in lever_names:
         infl = float(influences.get(name, 0.0))
-        share = round(infl / max_influence, 4)
-        included = infl > 0.0 and infl >= threshold - 1e-12
+        ratio = infl / max_influence
+        share = round(ratio, 4)
+        included = infl > 0.0 and ratio >= min_influence_share - 1e-9
         decisions.append(
             LeverInfluenceDecision(
                 lever_name=name,
@@ -551,10 +558,20 @@ def count_excluded_combination_tuples(
     lever_names: list[str],
     baseline_config: dict[str, Any],
     exclude_patterns: list[dict[str, Any]],
-) -> int:
-    """Count distinct non-baseline tuples in the lever_names search space matched by exclude_patterns."""
+    *,
+    max_steps: int = MAX_EXCLUSION_COUNT_STEPS,
+) -> int | None:
+    """Count distinct non-baseline tuples in the lever_names search space matched by exclude_patterns.
+
+    Returns None if the inclusion-exclusion work exceeds max_steps.
+    """
     if not lever_names or not exclude_patterns:
         return 0
+    if len(exclude_patterns) > MAX_EXCLUDE_PATTERNS:
+        raise ValueError(
+            f"exclude_patterns cannot exceed {MAX_EXCLUDE_PATTERNS} patterns "
+            f"(got {len(exclude_patterns)})"
+        )
 
     distinct_keys_by_lever: dict[str, set[str]] = {}
     for name in lever_names:
@@ -610,9 +627,17 @@ def count_excluded_combination_tuples(
             total -= 1
         return max(0, total)
 
+    steps = 0
+    budget_exceeded = False
+
     def _dfs(idx: int, current: dict[str, str], sign: int) -> int:
+        nonlocal steps, budget_exceeded
         acc = 0
         for i in range(idx, len(norm_patterns)):
+            steps += 1
+            if steps > max_steps:
+                budget_exceeded = True
+                return 0
             pat = norm_patterns[i]
             conflict = False
             merged = dict(current)
@@ -625,9 +650,14 @@ def count_excluded_combination_tuples(
                 continue
             acc += sign * _count_single(merged)
             acc += _dfs(i + 1, merged, -sign)
+            if budget_exceeded:
+                return 0
         return acc
 
-    return _dfs(0, {}, 1)
+    result = _dfs(0, {}, 1)
+    if budget_exceeded:
+        return None
+    return result
 
 
 def iter_planned_combination_tuples(
