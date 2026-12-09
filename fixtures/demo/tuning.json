@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {"id": "demo-tune-001", "content": "synthetic tuning prompt 1: summarize release notes"},
+    {"id": "demo-tune-002", "content": "synthetic tuning prompt 2: classify support ticket"},
+    {"id": "demo-tune-003", "content": "synthetic tuning prompt 3: extract invoice fields"},
+    {"id": "demo-tune-004", "content": "synthetic tuning prompt 4: answer policy question"}
+  ]
+}

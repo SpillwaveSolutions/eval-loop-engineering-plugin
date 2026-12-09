@@ -1,0 +1,47 @@
+{
+  "experiment_id": "eval-loop-demo",
+  "primary_metric": {
+    "name": "accuracy_score",
+    "direction": "maximize"
+  },
+  "min_gain": 2.0,
+  "guardrails": {
+    "error_rate": {
+      "min": 0.0,
+      "max": 0.05
+    }
+  },
+  "secondary_metrics": [
+    "latency_ms"
+  ],
+  "seeds": [1, 2, 3],
+  "baseline_config": {
+    "A": "A0",
+    "B": "B0"
+  },
+  "levers": [
+    {
+      "name": "A",
+      "baseline": "A0",
+      "candidates": ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11"],
+      "hypothesis": "Tune lever A while holding lever B at B0 to improve accuracy_score."
+    },
+    {
+      "name": "B",
+      "baseline": "B0",
+      "candidates": ["B1", "B2"],
+      "hypothesis": "Tune lever B while holding lever A at A0 to improve accuracy_score."
+    }
+  ],
+  "shortlist_k": 2,
+  "loop_cap": 10,
+  "combination_cap": 10,
+  "miss_threshold": 3,
+  "tuning_dataset": "tuning.json",
+  "holdout_dataset": "holdout.json",
+  "harness": {
+    "python": "fixtures.oracle_harness:evaluate_demo"
+  },
+  "scorer_revision": "demo-scorer-v1",
+  "harness_revision": "demo-oracle-v1"
+}

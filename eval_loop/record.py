@@ -128,8 +128,12 @@ def _normalize_path_string(value: str, run_dir: Path | None) -> str:
                 return "<HISTORY_DIR>/holdout-history.jsonl"
             return "<RUN_PARENT>/" + rel
 
+    # Normalize holdout history files regardless of parent directory.
+    if norm == "holdout-history.jsonl" or norm.endswith("/holdout-history.jsonl"):
+        return "<HISTORY_DIR>/holdout-history.jsonl"
+
     # Strip absolute prefixes down to repo-relative anchors if present.
-    for anchor in ("/fixtures/", "/eval_loop/", "/tests/", "/plugin/"):
+    for anchor in ("/fixtures/", "/eval_loop/", "/scripts/", "/tests/", "/plugin/"):
         idx = norm.find(anchor)
         if idx != -1:
             return "<ROOT>" + norm[idx:]
@@ -145,6 +149,7 @@ def _normalize_path_string(value: str, run_dir: Path | None) -> str:
 _PATH_KEYS = frozenset(
     {
         "path",
+        "dataset_path",
         "tuning_dataset",
         "holdout_dataset",
         "history_path",

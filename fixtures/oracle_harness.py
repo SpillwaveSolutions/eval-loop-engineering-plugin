@@ -157,6 +157,18 @@ def evaluate(request: dict[str, Any]) -> dict[str, Any]:
     return evaluate_with_scenario(request, scenario)
 
 
+_DEMO_SCENARIO_CACHE: dict[str, Any] | None = None
+
+
+def evaluate_demo(request: dict[str, Any]) -> dict[str, Any]:
+    """In-process Python adapter entry point for the shipped demo: fixtures.oracle_harness:evaluate_demo."""
+    global _DEMO_SCENARIO_CACHE
+    if _DEMO_SCENARIO_CACHE is None:
+        demo_oracle = Path(__file__).resolve().parent / "demo" / "oracle.json"
+        _DEMO_SCENARIO_CACHE = load_scenario(demo_oracle)
+    return evaluate_with_scenario(request, _DEMO_SCENARIO_CACHE)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point: python fixtures/oracle_harness.py <scenario.json>."""
     args = sys.argv[1:] if argv is None else argv

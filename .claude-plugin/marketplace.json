@@ -1,0 +1,35 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "eval-loop-engineering-marketplace",
+  "description": "Reproducible evaluation loop controller and skill: measure a baseline, tune one lever at a time, search shortlisted combinations, enforce budgets and replanning, freeze a candidate, and validate once on a sealed holdout.",
+  "owner": {
+    "name": "Rick Hightower",
+    "url": "https://github.com/RichardHightower"
+  },
+  "plugins": [
+    {
+      "name": "eval-loop-engineering",
+      "source": "./",
+      "description": "Reproducible evaluation loop controller and skill: measure a baseline, tune one lever at a time, search shortlisted combinations, enforce budgets and replanning, freeze a candidate, and validate once on a sealed holdout.",
+      "version": "0.1.0",
+      "homepage": "https://github.com/SpillwaveSolutions/eval-loop-engineering-plugin",
+      "repository": "https://github.com/SpillwaveSolutions/eval-loop-engineering-plugin",
+      "license": "MIT",
+      "keywords": [
+        "eval-loop",
+        "evaluation",
+        "tuning",
+        "holdout",
+        "reproducible",
+        "agent-plugins",
+        "claude-code",
+        "codex",
+        "grok-build"
+      ],
+      "author": {
+        "name": "Rick Hightower"
+      },
+      "category": "development"
+    }
+  ]
+}

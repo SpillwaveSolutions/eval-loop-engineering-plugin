@@ -1,0 +1,88 @@
+---
+name: eval-loop
+description: >
+  Run a reproducible evaluation loop from a measured baseline to a holdout-tested
+  decision. Measure a baseline, tune one lever at a time with independent budgets,
+  shortlist top settings, test shortlisted combinations, enforce caps and replanning,
+  freeze a candidate, and validate once on a sealed holdout. Use when asked for
+  "eval loop", "tune this eval", "run the eval loop", "baseline then tune",
+  "lever tuning", or "holdout".
+---
+
+# eval-loop
+
+Drive a user's evaluation harness from a measured tuning baseline to a sealed holdout decision using the shared controller. Every decision must be explainable from the append-only run record alone.
+
+## Agent boundaries
+
+What you may do:
+- Propose ordered levers, candidate settings, and a hypothesis for each lever.
+- Propose in-scope replans when a loop pauses on consecutive misses (untried values or order for that lever only, or untried shortlisted tuples in the combination loop).
+- Supply Tech Council advice JSON (recorded or live) or mark advice unavailable with a reason.
+- Write or help wire the experiment declaration JSON and harness adapter script.
+
+What you may not do:
+- Assign or modify primary, secondary, or guardrail scores.
+- Increment, reset, or override trial counters, miss streaks, or budget caps.
+- Edit, delete, or reorder earlier lines in `events.jsonl`.
+- Inspect holdout case contents or scores before the controller freezes a candidate and opens the holdout.
+
+## Launcher path by host
+
+Use Python 3.10+ with no `PYTHONPATH` setup required:
+
+- Claude Code and Grok Build: `"${CLAUDE_PLUGIN_ROOT}/scripts/eval_loop.py"`
+- Codex: `scripts/eval_loop.py` in the plugin directory (the parent of this skill's `skills/` directory)
+
+Below, `<launcher>` refers to that path.
+
+## Smoke test (shipped demo)
+
+Run the shipped synthetic demo to verify the installation before tuning a real harness:
+
+```bash
+python3 <launcher> demo --run-dir runs/demo-smoke/run
+```
+
+A healthy installation prints `DEMO MATCH` and exits with code 0. Holdout history for the demo is stored in the parent of `--run-dir` (`runs/demo-smoke/holdout-history.jsonl`), so a fresh parent directory always tests a fresh holdout.
+
+## Running an experiment
+
+1. Write the experiment declaration JSON. See [Declare metrics and limits](../../README.md#declare-metrics-and-limits).
+2. Wire a harness adapter (command or Python callable). See [Write a harness adapter](../../README.md#write-a-harness-adapter).
+3. Prepare an advice file for recorded mode, or omit `--advice` for unavailable mode. See [Write the advice file](../../README.md#write-the-advice-file).
+4. Run the controller:
+
+```bash
+python3 <launcher> run \
+  --experiment path/to/experiment.json \
+  --advice path/to/advice.json \
+  --run-dir runs/<experiment-name>/run-001
+```
+
+Omit `--advice` if Tech Council advice is unavailable. The controller records the unavailable reason and continues with the local plan.
+
+## Reading the record and report
+
+Every run writes three files inside `--run-dir`:
+- `events.jsonl`: the append-only, versioned event stream owned by the controller.
+- `report.md`: the human-readable summary of baseline, budgets, plans, coverage, freeze, holdout validation, decision, and limitations.
+- `report.json`: the structured report built solely from `events.jsonl`.
+
+To regenerate reports from an existing record without running the harness:
+
+```bash
+python3 <launcher> report --run-dir runs/<experiment-name>/run-001
+```
+
+To print a normalized record with run IDs, timestamps, host metadata, and local path prefixes stripped for cross-host comparison:
+
+```bash
+python3 <launcher> normalize --run-dir runs/<experiment-name>/run-001
+```
+
+See [Read the record](../../README.md#read-the-record) for event types and annotated examples.
+
+## Run directory hygiene
+
+Store real runs and generated outputs in `runs/` (or a private directory outside the repository). Ensure `runs/` and `.eval-loop/` are listed in `.gitignore` so private inputs and run records are never committed.

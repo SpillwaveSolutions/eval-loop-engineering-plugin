@@ -1,0 +1,28 @@
+{
+  "name": "eval-loop-engineering",
+  "version": "0.1.0",
+  "description": "Reproducible evaluation loop controller and skill: measure a baseline, tune one lever at a time, search shortlisted combinations, enforce budgets and replanning, freeze a candidate, and validate once on a sealed holdout.",
+  "author": {
+    "name": "Rick Hightower",
+    "url": "https://github.com/RichardHightower"
+  },
+  "homepage": "https://github.com/SpillwaveSolutions/eval-loop-engineering-plugin",
+  "repository": "https://github.com/SpillwaveSolutions/eval-loop-engineering-plugin",
+  "license": "MIT",
+  "keywords": [
+    "eval-loop",
+    "evaluation",
+    "tuning",
+    "holdout",
+    "reproducible",
+    "agent-plugins",
+    "claude-code",
+    "codex",
+    "grok-build"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Eval Loop Engineering",
+    "shortDescription": "Reproducible baseline-to-holdout evaluation loop tuning with budgets and sealed holdout validation."
+  }
+}
