@@ -165,8 +165,8 @@ Field reference and defaults:
 | `cost_ceiling` | No | `null` | Optional positive hard cost ceiling. Requires `cost_bound_per_repeat` or `cost_bound_per_eval` in `harness`. |
 | `tuning_dataset` | Yes | None | Path to the tuning dataset manifest JSON. |
 | `holdout_dataset` | Yes | None | Path to the holdout dataset manifest JSON. Must be disjoint from tuning by case ID and content hash. |
-| `holdout_history_path` | No | `<run-dir-parent>/holdout-history.jsonl` | Path to the shared holdout digest history file. |
-| `harness` | Yes | None | Either `{"command": [...]}` or `{"python": "module:function"}`, plus optional `cost_bound_per_repeat`, `cost_bound_per_eval`, and `timeout_seconds` (positive number, command harnesses only). |
+| `holdout_history_path` | No | `<run-dir-parent>/holdout-history.jsonl` | Path to the shared holdout digest history file. Concurrent access to a shared history file is safe on POSIX only. |
+| `harness` | Yes | None | Either `{"command": [...]}` or `{"python": "module:function"}`, plus optional `cost_bound_per_repeat` (per-repeat limit), `cost_bound_per_eval` (enforced on the total cost of one evaluation summed across seeds, not split evenly per repeat), and `timeout_seconds` (positive number, command harnesses only). |
 | `scorer_revision` | Yes | None | Revision identifier for the scorer. |
 | `harness_revision` | Yes | None | Revision identifier for the harness. |
 
@@ -378,4 +378,4 @@ How to read this event: on a fresh holdout, the frozen candidate scored `117.0` 
 - The `gain >= min_gain` and `gain > spread` rule is a conservative, reproducible noise screen. It is not a statistical significance test.
 - This repository contains synthetic datasets and synthetic expected results only.
 - Keep real datasets and generated runs in `runs/` or a private path outside the repository. Both `runs/` and `.eval-loop/` are listed in `.gitignore`.
-- Holdout prior-use checks cover only the configured local history file. Independent or missing history files cannot prove first use across machines.
+- Holdout prior-use checks cover only the configured local history file. Independent or missing history files cannot prove first use across machines. Concurrent access to a shared holdout history file is safe on POSIX only.

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .rules import canonical_json
 
@@ -67,6 +67,114 @@ class PauseAdvice:
     raw_extra_fields: dict[str, Any] | None = None
 
 
+def _validate_advice_shape(data: Any, source: str) -> None:
+    """Validate the full shape of an advice JSON object before the run starts."""
+    if not isinstance(data, dict):
+        raise DeclarationError(f"Advice file {source} must contain a JSON object")
+
+    mode = data.get("mode", "recorded")
+    if not isinstance(mode, str) or mode not in ("recorded", "unavailable", "live"):
+        raise DeclarationError(f"Unsupported advisor mode in {source}: {mode!r}")
+
+    if "unavailable_reason" in data and data["unavailable_reason"] is not None:
+        if not isinstance(data["unavailable_reason"], str):
+            raise DeclarationError(
+                f"Advice file {source} 'unavailable_reason' must be a string"
+            )
+
+    if "initial_plan" in data:
+        init = data["initial_plan"]
+        if not isinstance(init, dict):
+            raise DeclarationError(
+                f"Advice file {source} 'initial_plan' must be a JSON object"
+            )
+        if "mode" in init:
+            imode = init["mode"]
+            if not isinstance(imode, str) or imode not in ("recorded", "unavailable", "live"):
+                raise DeclarationError(
+                    f"Advice file {source} 'initial_plan.mode' must be a valid mode string"
+                )
+        if "unavailable_reason" in init and init["unavailable_reason"] is not None:
+            if not isinstance(init["unavailable_reason"], str):
+                raise DeclarationError(
+                    f"Advice file {source} 'initial_plan.unavailable_reason' must be a string"
+                )
+        if "consolidation" in init and not isinstance(init["consolidation"], str):
+            raise DeclarationError(
+                f"Advice file {source} 'initial_plan.consolidation' must be a string"
+            )
+        for list_key in ("critiques", "dispositions"):
+            if list_key in init:
+                val = init[list_key]
+                if not isinstance(val, list) or not all(isinstance(item, dict) for item in val):
+                    raise DeclarationError(
+                        f"Advice file {source} 'initial_plan.{list_key}' must be a list of objects"
+                    )
+
+    if "pauses" in data:
+        pauses = data["pauses"]
+        if not isinstance(pauses, dict):
+            raise DeclarationError(f"Advice file {source} 'pauses' must be a JSON object")
+        for loop_id, loop_pauses in pauses.items():
+            if not isinstance(loop_id, str) or not loop_id.strip():
+                raise DeclarationError(
+                    f"Advice file {source} 'pauses' keys must be non-empty loop ID strings"
+                )
+            if not isinstance(loop_pauses, dict):
+                raise DeclarationError(
+                    f"Advice file {source} 'pauses[{loop_id!r}]' must be a JSON object"
+                )
+            for pause_key, entry in loop_pauses.items():
+                if not isinstance(pause_key, str) or not pause_key.isdigit() or int(pause_key) < 1:
+                    raise DeclarationError(
+                        f"Advice file {source} 'pauses[{loop_id!r}]' pause index {pause_key!r} "
+                        "must be a positive integer string"
+                    )
+                if not isinstance(entry, dict):
+                    raise DeclarationError(
+                        f"Advice file {source} 'pauses[{loop_id!r}][{pause_key!r}]' "
+                        "must be a JSON object"
+                    )
+                if "mode" in entry:
+                    emode = entry["mode"]
+                    if not isinstance(emode, str) or emode not in (
+                        "recorded",
+                        "unavailable",
+                        "live",
+                    ):
+                        raise DeclarationError(
+                            f"Advice file {source} 'pauses[{loop_id!r}][{pause_key!r}].mode' "
+                            "must be a valid mode string"
+                        )
+                if "unavailable_reason" in entry and entry["unavailable_reason"] is not None:
+                    if not isinstance(entry["unavailable_reason"], str):
+                        raise DeclarationError(
+                            f"Advice file {source} 'pauses[{loop_id!r}][{pause_key!r}]"
+                            ".unavailable_reason' must be a string"
+                        )
+                if "consolidation" in entry and not isinstance(entry["consolidation"], str):
+                    raise DeclarationError(
+                        f"Advice file {source} 'pauses[{loop_id!r}][{pause_key!r}]"
+                        ".consolidation' must be a string"
+                    )
+                for list_key in ("adopted", "declined", "critiques"):
+                    if list_key in entry:
+                        val = entry[list_key]
+                        if not isinstance(val, list) or not all(
+                            isinstance(item, dict) for item in val
+                        ):
+                            raise DeclarationError(
+                                f"Advice file {source} 'pauses[{loop_id!r}][{pause_key!r}]"
+                                f".{list_key}' must be a list of objects"
+                            )
+                if "candidates" in entry and entry["candidates"] is not None:
+                    if not isinstance(entry["candidates"], list):
+                        raise DeclarationError(
+                            f"Advice file {source} 'pauses[{loop_id!r}][{pause_key!r}]"
+                            ".candidates' must be a list"
+                        )
+
+
 class Advisor:
     """Loads recorded offline advice or runs in unavailable mode. Advice never vetoes."""
 
@@ -98,8 +206,7 @@ class Advisor:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError) as exc:
             raise DeclarationError(f"Invalid JSON in advice file {p}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise DeclarationError(f"Advice file {p} must contain a JSON object")
+        _validate_advice_shape(data, str(p))
         mode = data.get("mode", "recorded")
         if mode == "unavailable":
             return cls(
@@ -107,8 +214,6 @@ class Advisor:
                 advice_data=data,
                 unavailable_reason=data.get("unavailable_reason", "Council unavailable"),
             )
-        if mode not in ("recorded", "live"):
-            raise DeclarationError(f"Unsupported advisor mode in {p}: {mode!r}")
         return cls(mode=mode, advice_data=data)
 
     def get_initial_advice(self) -> InitialAdvice:
@@ -234,7 +339,8 @@ def validate_combination_replan(
     *,
     proposed_candidates: list[Any] | None,
     current_queue_keys: list[str],
-    allowed_shortlisted_keys: set[str],
+    allowed_shortlisted_keys: set[str] | None = None,
+    is_allowed_config: Callable[[dict[str, Any]], bool] | None = None,
     tried_config_keys: set[str],
     baseline_key: str,
     extra_fields: dict[str, Any] | None = None,
@@ -263,7 +369,13 @@ def validate_combination_replan(
         cfg_key = canonical_json(item)
         if cfg_key == baseline_key:
             raise ReplanScopeError("Combination replan cannot include the full baseline config")
-        if cfg_key not in allowed_shortlisted_keys:
+        if is_allowed_config is not None:
+            allowed = is_allowed_config(item)
+        elif allowed_shortlisted_keys is not None:
+            allowed = cfg_key in allowed_shortlisted_keys
+        else:
+            allowed = False
+        if not allowed:
             raise ReplanScopeError(
                 f"Combination replan proposed a config outside shortlisted tuples: {item!r}"
             )

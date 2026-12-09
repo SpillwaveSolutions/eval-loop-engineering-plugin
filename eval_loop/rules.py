@@ -6,7 +6,7 @@ import heapq
 import json
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterator
 
 
 def canonical_json(obj: Any) -> str:
@@ -280,31 +280,92 @@ class CombinationCandidate:
     source_ids: dict[str, str]
 
 
-def generate_combination_tuples(
+def count_combination_search_space(
     shortlists: dict[str, list[ShortlistEntry]],
     lever_names: list[str],
     baseline_config: dict[str, Any],
-    limit: int | None = None,
-) -> list[CombinationCandidate]:
-    """Generate ordered distinct non-baseline combination tuples from lever shortlists.
+) -> int:
+    """Compute the number of distinct non-baseline combination tuples arithmetically."""
+    if not lever_names:
+        return 0
+    total = 1
+    all_contain_baseline = True
+    for name in lever_names:
+        entries = shortlists.get(name, [])
+        distinct_keys = {canonical_json(e.value) for e in entries}
+        if not distinct_keys:
+            return 0
+        total *= len(distinct_keys)
+        if canonical_json(baseline_config[name]) not in distinct_keys:
+            all_contain_baseline = False
+    if all_contain_baseline:
+        total -= 1
+    return max(0, total)
+
+
+def build_combination_candidate(
+    config: dict[str, Any],
+    shortlists: dict[str, list[ShortlistEntry]],
+    lever_names: list[str],
+    baseline_config: dict[str, Any],
+) -> CombinationCandidate | None:
+    """Validate config against lever shortlists and build its CombinationCandidate, or None."""
+    if not isinstance(config, dict):
+        return None
+    if set(config.keys()) != set(baseline_config.keys()):
+        return None
+    lever_set = set(lever_names)
+    for k, base_val in baseline_config.items():
+        if k not in lever_set and canonical_json(config[k]) != canonical_json(base_val):
+            return None
+    if canonical_json(config) == canonical_json(baseline_config):
+        return None
+
+    ranks: list[int] = []
+    source_ids: dict[str, str] = {}
+    for name in lever_names:
+        entries = sorted(shortlists.get(name, []), key=lambda e: e.rank)
+        target_key = canonical_json(config[name])
+        matched: ShortlistEntry | None = None
+        for entry in entries:
+            if canonical_json(entry.value) == target_key:
+                matched = entry
+                break
+        if matched is None:
+            return None
+        ranks.append(matched.rank)
+        source_ids[name] = matched.source_id
+
+    rank_tuple = tuple(ranks)
+    return CombinationCandidate(
+        rank_tuple=rank_tuple,
+        rank_sum=sum(rank_tuple),
+        config=dict(config),
+        source_ids=source_ids,
+    )
+
+
+def iter_combination_tuples(
+    shortlists: dict[str, list[ShortlistEntry]],
+    lever_names: list[str],
+    baseline_config: dict[str, Any],
+) -> Iterator[CombinationCandidate]:
+    """Lazily yield ordered distinct non-baseline combination tuples from lever shortlists.
 
     Order by increasing sum of 1-based shortlist ranks, then lexicographically by rank tuple.
     Skip duplicates and the full baseline configuration. Uses a min-heap over index tuples so
     the full Cartesian product is never materialized up front.
     """
     if not lever_names:
-        return []
-    if limit is not None and limit <= 0:
-        return []
+        return
 
     sorted_lists = [sorted(shortlists[name], key=lambda e: e.rank) for name in lever_names]
     if any(not lst for lst in sorted_lists):
-        return []
+        return
 
     num_levers = len(lever_names)
     baseline_key = canonical_json(baseline_config)
     seen_keys: set[str] = {baseline_key}
-    ordered: list[CombinationCandidate] = []
 
     start_idx = (0,) * num_levers
     start_ranks = tuple(sorted_lists[i][0].rank for i in range(num_levers))
@@ -328,16 +389,12 @@ def generate_combination_tuples(
         cfg_key = canonical_json(cfg)
         if cfg_key not in seen_keys:
             seen_keys.add(cfg_key)
-            ordered.append(
-                CombinationCandidate(
-                    rank_tuple=r_tuple,
-                    rank_sum=r_sum,
-                    config=cfg,
-                    source_ids=source_ids,
-                )
+            yield CombinationCandidate(
+                rank_tuple=r_tuple,
+                rank_sum=r_sum,
+                config=cfg,
+                source_ids=source_ids,
             )
-            if limit is not None and len(ordered) >= limit:
-                break
 
         for j in range(num_levers):
             next_pos = idx_tuple[j] + 1
@@ -350,4 +407,19 @@ def generate_combination_tuples(
                     nxt_sum = r_sum - r_tuple[j] + new_rank
                     heapq.heappush(heap, (nxt_sum, nxt_ranks, nxt_idx))
 
+
+def generate_combination_tuples(
+    shortlists: dict[str, list[ShortlistEntry]],
+    lever_names: list[str],
+    baseline_config: dict[str, Any],
+    limit: int | None = None,
+) -> list[CombinationCandidate]:
+    """Generate ordered distinct non-baseline combination tuples from lever shortlists."""
+    if limit is not None and limit <= 0:
+        return []
+    ordered: list[CombinationCandidate] = []
+    for cand in iter_combination_tuples(shortlists, lever_names, baseline_config):
+        ordered.append(cand)
+        if limit is not None and len(ordered) >= limit:
+            break
     return ordered

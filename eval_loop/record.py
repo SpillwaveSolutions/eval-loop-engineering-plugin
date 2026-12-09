@@ -24,6 +24,7 @@ VALID_EVENT_TYPES = frozenset(
         "pause",
         "replan",
         "reservation",
+        "stage_reservation",
         "result",
         "error",
         "shortlist",

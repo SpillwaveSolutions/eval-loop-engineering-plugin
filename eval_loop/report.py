@@ -24,13 +24,23 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
     report_ev: dict[str, Any] = {}
 
     reservations_by_global: dict[int, dict[str, Any]] = {}
+    pending_baseline_reservations: list[dict[str, Any]] = []
+    pending_holdout_reservations: list[dict[str, Any]] = []
 
     for ev in events:
         etype = ev.get("type")
         if etype == "declaration":
             decl = ev
+        elif etype == "stage_reservation":
+            stage = ev.get("stage")
+            if stage == "baseline":
+                pending_baseline_reservations.append(ev)
+            elif stage == "holdout":
+                pending_holdout_reservations.append(ev)
         elif etype == "baseline":
             baseline = ev
+            if pending_baseline_reservations:
+                pending_baseline_reservations.pop()
         elif etype in ("plan", "replan"):
             plans.append(ev)
         elif etype == "pause":
@@ -75,6 +85,8 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
             holdout_open = ev
         elif etype == "validation":
             validation = ev
+            if pending_holdout_reservations:
+                pending_holdout_reservations.pop()
         elif etype == "report":
             report_ev = ev
 
@@ -92,9 +104,15 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
         coverage_text = "not reached"
 
     # Compute costs separately: tuning baseline, tuning trials, holdout validation.
-    baseline_cost = float(baseline.get("cost", 0.0)) if baseline else 0.0
+    unmatched_baseline_cost = sum(
+        float(r.get("cost_bound") or 0.0) for r in pending_baseline_reservations
+    )
+    unmatched_holdout_cost = sum(
+        float(r.get("cost_bound") or 0.0) for r in pending_holdout_reservations
+    )
+    baseline_cost = (float(baseline.get("cost", 0.0)) if baseline else 0.0) + unmatched_baseline_cost
     tuning_trial_cost = sum(float(t.get("cost") or 0.0) for t in trials)
-    holdout_cost = float(validation.get("cost", 0.0)) if validation else 0.0
+    holdout_cost = (float(validation.get("cost", 0.0)) if validation else 0.0) + unmatched_holdout_cost
 
     # Limitations list
     limitations: list[str] = [

@@ -88,14 +88,15 @@ class TestHoldoutCrash(unittest.TestCase):
             holdout_digest = seed_events[open_idx]["dataset_digest"]
 
             # Simulate resume with a history file that does not yet have the digest (worst-case crash).
+            if seed_history.exists():
+                seed_history.unlink()
             resume_dir = Path(tmp) / "resume_run"
             resume_dir.mkdir(parents=True, exist_ok=True)
             with (resume_dir / "events.jsonl").open("w", encoding="utf-8") as f:
                 for ev in truncated:
                     f.write(json.dumps(ev, sort_keys=True) + "\n")
 
-            resume_history = Path(tmp) / "resume-history.jsonl"
-            decl_resume = load_declaration(_decl(str(resume_history)))
+            decl_resume = load_declaration(_decl(str(seed_history)))
             with oracle_harness.use_scenario(SCENARIOS_DIR / "holdout_integrity.json") as call_log:
                 report = EvalLoopController(decl_resume, Advisor(mode="unavailable"), resume_dir).run()
                 holdout_calls = [c for c in call_log if c["stage"] == "holdout"]
@@ -106,10 +107,10 @@ class TestHoldoutCrash(unittest.TestCase):
             self.assertEqual(report["decision"], "retain_baseline")
             self.assertEqual(report["reason"], "interrupted validation")
             # Holdout history must contain the digest.
-            self.assertTrue(resume_history.exists())
+            self.assertTrue(seed_history.exists())
             hist_lines = [
                 json.loads(line)
-                for line in resume_history.read_text(encoding="utf-8").splitlines()
+                for line in seed_history.read_text(encoding="utf-8").splitlines()
                 if line.strip()
             ]
             self.assertTrue(any(h["holdout_digest"] == holdout_digest for h in hist_lines))

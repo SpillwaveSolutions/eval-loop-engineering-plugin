@@ -42,50 +42,6 @@ def validate_repeat_output(
     if not isinstance(raw, dict):
         raise HarnessError(f"Harness returned non-dict result: {type(raw).__name__}")
 
-    if "primary" not in raw:
-        raise HarnessError("Harness result missing required 'primary' field")
-    primary = raw["primary"]
-    if not is_finite_number(primary):
-        raise HarnessError(f"Harness 'primary' value is not a finite number: {primary!r}")
-
-    guardrails_raw = raw.get("guardrails")
-    if not isinstance(guardrails_raw, dict):
-        raise HarnessError("Harness result missing 'guardrails' dict")
-    guardrails: dict[str, float] = {}
-    for g_name in declared_guardrails:
-        if g_name not in guardrails_raw:
-            raise HarnessError(f"Harness result missing declared guardrail {g_name!r}")
-        g_val = guardrails_raw[g_name]
-        if not is_finite_number(g_val):
-            raise HarnessError(
-                f"Harness guardrail {g_name!r} is not a finite number: {g_val!r}"
-            )
-        guardrails[g_name] = float(g_val)
-    # Also preserve any extra guardrails if finite.
-    for g_name, g_val in guardrails_raw.items():
-        if g_name not in guardrails:
-            if not is_finite_number(g_val):
-                raise HarnessError(
-                    f"Harness guardrail {g_name!r} is not a finite number: {g_val!r}"
-                )
-            guardrails[g_name] = float(g_val)
-
-    secondary_raw = raw.get("secondary", {})
-    if secondary_raw is None:
-        secondary_raw = {}
-    if not isinstance(secondary_raw, dict):
-        raise HarnessError("Harness 'secondary' field must be a dict")
-    secondary: dict[str, float] = {}
-    for s_name, s_val in secondary_raw.items():
-        if not is_finite_number(s_val):
-            raise HarnessError(
-                f"Harness secondary metric {s_name!r} is not a finite number: {s_val!r}"
-            )
-        secondary[s_name] = float(s_val)
-    for s_name in declared_secondary:
-        if s_name in secondary_raw and not is_finite_number(secondary_raw[s_name]):
-            raise HarnessError(f"Harness secondary metric {s_name!r} is invalid")
-
     cost_raw = raw.get("cost", 0.0)
     if not is_finite_number(cost_raw) or float(cost_raw) < 0:
         raise HarnessError(f"Harness 'cost' must be a non-negative finite number: {cost_raw!r}")
@@ -95,6 +51,71 @@ def validate_repeat_output(
             f"Harness 'cost' ({cost_val}) exceeds declared per-repeat bound ({max_cost_per_repeat})",
             charged_cost=cost_val,
         )
+
+    if "primary" not in raw:
+        raise HarnessError(
+            "Harness result missing required 'primary' field",
+            charged_cost=cost_val,
+        )
+    primary = raw["primary"]
+    if not is_finite_number(primary):
+        raise HarnessError(
+            f"Harness 'primary' value is not a finite number: {primary!r}",
+            charged_cost=cost_val,
+        )
+
+    guardrails_raw = raw.get("guardrails")
+    if not isinstance(guardrails_raw, dict):
+        raise HarnessError(
+            "Harness result missing 'guardrails' dict",
+            charged_cost=cost_val,
+        )
+    guardrails: dict[str, float] = {}
+    for g_name in declared_guardrails:
+        if g_name not in guardrails_raw:
+            raise HarnessError(
+                f"Harness result missing declared guardrail {g_name!r}",
+                charged_cost=cost_val,
+            )
+        g_val = guardrails_raw[g_name]
+        if not is_finite_number(g_val):
+            raise HarnessError(
+                f"Harness guardrail {g_name!r} is not a finite number: {g_val!r}",
+                charged_cost=cost_val,
+            )
+        guardrails[g_name] = float(g_val)
+    # Also preserve any extra guardrails if finite.
+    for g_name, g_val in guardrails_raw.items():
+        if g_name not in guardrails:
+            if not is_finite_number(g_val):
+                raise HarnessError(
+                    f"Harness guardrail {g_name!r} is not a finite number: {g_val!r}",
+                    charged_cost=cost_val,
+                )
+            guardrails[g_name] = float(g_val)
+
+    secondary_raw = raw.get("secondary", {})
+    if secondary_raw is None:
+        secondary_raw = {}
+    if not isinstance(secondary_raw, dict):
+        raise HarnessError(
+            "Harness 'secondary' field must be a dict",
+            charged_cost=cost_val,
+        )
+    secondary: dict[str, float] = {}
+    for s_name, s_val in secondary_raw.items():
+        if not is_finite_number(s_val):
+            raise HarnessError(
+                f"Harness secondary metric {s_name!r} is not a finite number: {s_val!r}",
+                charged_cost=cost_val,
+            )
+        secondary[s_name] = float(s_val)
+    for s_name in declared_secondary:
+        if s_name in secondary_raw and not is_finite_number(secondary_raw[s_name]):
+            raise HarnessError(
+                f"Harness secondary metric {s_name!r} is invalid",
+                charged_cost=cost_val,
+            )
 
     return RepeatResult(
         seed=seed,
@@ -175,13 +196,8 @@ class HarnessAdapter:
             return float(val) * num_seeds
         return None
 
-    def repeat_cost_bound(self, num_seeds: int) -> float | None:
-        """Return conservative per-repeat cost bound, if declared."""
-        if "cost_bound_per_eval" in self.spec:
-            val = self.spec["cost_bound_per_eval"]
-            if not is_finite_number(val) or float(val) < 0:
-                raise ValueError("cost_bound_per_eval must be a non-negative finite number")
-            return float(val) / num_seeds
+    def repeat_cost_bound(self, num_seeds: int = 1) -> float | None:
+        """Return declared per-repeat cost bound, if cost_bound_per_repeat is set."""
         if "cost_bound_per_repeat" in self.spec:
             val = self.spec["cost_bound_per_repeat"]
             if not is_finite_number(val) or float(val) < 0:
