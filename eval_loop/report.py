@@ -16,6 +16,7 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
     plans: list[dict[str, Any]] = []
     pauses: list[dict[str, Any]] = []
     shortlists: dict[str, dict[str, Any]] = {}
+    loop_starts: dict[str, dict[str, Any]] = {}
     loop_stops: dict[str, dict[str, Any]] = {}
     trials: list[dict[str, Any]] = []
     freeze: dict[str, Any] = {}
@@ -77,6 +78,8 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
             )
         elif etype == "shortlist":
             shortlists[str(ev["loop_id"])] = ev
+        elif etype == "loop_start":
+            loop_starts[str(ev["loop_id"])] = ev
         elif etype == "loop_stop":
             loop_stops[str(ev["loop_id"])] = ev
         elif etype == "freeze":
@@ -90,6 +93,7 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
         elif etype == "report":
             report_ev = ev
 
+    combo_start = loop_starts.get("combination", {})
     combo_stop = loop_stops.get("combination", {})
     search_space_size = combo_stop.get("search_space_size")
     evaluated_tuples = combo_stop.get("evaluated_tuples")
@@ -158,6 +162,7 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
         "limits": {
             "loop_cap": decl.get("loop_cap"),
             "combination_cap": decl.get("combination_cap"),
+            "combination_min_influence_share": decl.get("combination_min_influence_share"),
             "max_total_trials": decl.get("max_total_trials"),
             "miss_threshold": decl.get("miss_threshold"),
             "shortlist_k": decl.get("shortlist_k"),
@@ -200,6 +205,9 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
         "shortlists": shortlists,
         "loop_stops": loop_stops,
         "combination_coverage": {
+            "strategy": combo_stop.get("strategy") or combo_start.get("strategy"),
+            "included_levers": combo_start.get("included_levers"),
+            "lever_influences": combo_start.get("lever_influences"),
             "evaluated_tuples": evaluated_tuples,
             "search_space_size": search_space_size,
             "coverage_ratio": coverage_ratio,

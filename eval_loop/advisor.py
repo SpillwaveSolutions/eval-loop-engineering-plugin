@@ -33,6 +33,7 @@ _FORBIDDEN_REPLAN_KEYS = frozenset(
         "holdout_dataset",
         "loop_cap",
         "combination_cap",
+        "combination_min_influence_share",
         "max_total_trials",
         "cost_ceiling",
         "miss_threshold",

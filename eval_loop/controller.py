@@ -34,12 +34,16 @@ from .rules import (
     build_combination_candidate,
     canonical_json,
     check_guardrails_all_repeats,
+    compute_gain_and_spread,
+    compute_lever_influence,
     count_combination_search_space,
     evaluate_comparison,
     is_finite_number,
     iter_combination_tuples,
     oriented_mean,
+    paired_deltas,
     rank_shortlist,
+    select_influential_levers,
 )
 
 CONTROLLER_VERSION = "1.0.0"
@@ -60,6 +64,7 @@ _DECLARATION_DIGEST_KEYS = (
     "shortlist_k",
     "loop_cap",
     "combination_cap",
+    "combination_min_influence_share",
     "miss_threshold",
     "max_total_trials",
     "cost_ceiling",
@@ -115,6 +120,7 @@ class ExperimentDeclaration:
     harness_spec: dict[str, Any]
     scorer_revision: str
     harness_revision: str
+    combination_min_influence_share: float = 0.25
 
 
 @dataclass
@@ -254,6 +260,18 @@ def load_declaration(
 
     loop_cap = _pos_int("loop_cap", 10)
     combination_cap = _pos_int("combination_cap", 10)
+    raw_min_share = data.get("combination_min_influence_share", 0.25)
+    if raw_min_share is None:
+        raw_min_share = 0.25
+    if (
+        not is_finite_number(raw_min_share)
+        or float(raw_min_share) < 0.0
+        or float(raw_min_share) >= 1.0
+    ):
+        raise DeclarationError(
+            "combination_min_influence_share must be a finite number with 0 <= x < 1"
+        )
+    combination_min_influence_share = float(raw_min_share)
     miss_threshold = _pos_int("miss_threshold", 3)
     default_total = loop_cap * len(levers) + combination_cap
     if "max_total_trials" in data and data["max_total_trials"] is not None:
@@ -300,6 +318,7 @@ def load_declaration(
         shortlist_k=shortlist_k,
         loop_cap=loop_cap,
         combination_cap=combination_cap,
+        combination_min_influence_share=combination_min_influence_share,
         miss_threshold=miss_threshold,
         max_total_trials=max_total_trials,
         cost_ceiling=cost_ceiling,
@@ -736,6 +755,7 @@ class EvalLoopController:
             "shortlist_k": self.decl.shortlist_k,
             "loop_cap": self.decl.loop_cap,
             "combination_cap": self.decl.combination_cap,
+            "combination_min_influence_share": self.decl.combination_min_influence_share,
             "miss_threshold": self.decl.miss_threshold,
             "max_total_trials": self.decl.max_total_trials,
             "cost_ceiling": self.decl.cost_ceiling,
@@ -781,6 +801,8 @@ class EvalLoopController:
                     recorded_fields["holdout_history_path"] = str(
                         (self.run_dir.resolve().parent / "holdout-history.jsonl").resolve()
                     )
+                if "combination_min_influence_share" not in ev:
+                    recorded_fields["combination_min_influence_share"] = 0.25
                 if sha256_canonical(current_fields) != sha256_canonical(recorded_fields):
                     differing = [
                         k
@@ -859,24 +881,45 @@ class EvalLoopController:
                 ls["miss_streak"] = int(ev["miss_streak"])
             elif et == "shortlist":
                 lname = ev["lever_name"]
-                entries = [
-                    ShortlistEntry(
-                        rank=int(e["rank"]),
-                        value=e["value"],
-                        mean_primary=float(e["mean_primary"]),
-                        oriented_mean_primary=float(e["oriented_mean_primary"]),
-                        trial_ordinal=int(e["trial_ordinal"]),
-                        source_id=str(e["source_id"]),
-                        is_baseline=bool(e["is_baseline"]),
-                        scores_by_seed={int(k): float(v) for k, v in e["scores_by_seed"].items()},
-                        guardrails_by_seed={
-                            int(k): {gk: float(gv) for gk, gv in v.items()}
-                            for k, v in e["guardrails_by_seed"].items()
-                        },
+                base_meas = state["baseline"]
+                entries = []
+                for e in ev["entries"]:
+                    is_base = bool(e["is_baseline"])
+                    scores = {int(k): float(v) for k, v in e["scores_by_seed"].items()}
+                    if "gain_vs_baseline" in e:
+                        gain_vs_base = float(e["gain_vs_baseline"])
+                    elif is_base or base_meas is None:
+                        gain_vs_base = 0.0
+                    else:
+                        deltas = paired_deltas(
+                            scores,
+                            base_meas.scores_by_seed,
+                            self.decl.seeds,
+                            self.decl.direction,
+                        )
+                        gain_vs_base, _ = compute_gain_and_spread(deltas)
+                    entries.append(
+                        ShortlistEntry(
+                            rank=int(e["rank"]),
+                            value=e["value"],
+                            mean_primary=float(e["mean_primary"]),
+                            oriented_mean_primary=float(e["oriented_mean_primary"]),
+                            trial_ordinal=int(e["trial_ordinal"]),
+                            source_id=str(e["source_id"]),
+                            is_baseline=is_base,
+                            scores_by_seed=scores,
+                            guardrails_by_seed={
+                                int(k): {gk: float(gv) for gk, gv in v.items()}
+                                for k, v in e["guardrails_by_seed"].items()
+                            },
+                            gain_vs_baseline=gain_vs_base,
+                        )
                     )
-                    for e in ev["entries"]
-                ]
                 state["shortlists"][lname] = entries
+            elif et == "loop_start":
+                lid = ev["loop_id"]
+                ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
+                ls["started"] = True
             elif et == "loop_stop":
                 state["completed_loops"].add(ev["loop_id"])
                 state["loop_stop_incumbent_ids"][ev["loop_id"]] = ev.get("incumbent_id")
@@ -927,6 +970,7 @@ class EvalLoopController:
             "pending_pause": None,
             "queue_override": None,
             "measured_count": 0,
+            "started": False,
         }
 
     def run(self) -> dict[str, Any]:
@@ -1002,6 +1046,7 @@ class EvalLoopController:
                 "shortlist_k": self.decl.shortlist_k,
                 "loop_cap": self.decl.loop_cap,
                 "combination_cap": self.decl.combination_cap,
+                "combination_min_influence_share": self.decl.combination_min_influence_share,
                 "miss_threshold": self.decl.miss_threshold,
                 "max_total_trials": self.decl.max_total_trials,
                 "cost_ceiling": self.decl.cost_ceiling,
@@ -1583,21 +1628,37 @@ class EvalLoopController:
             scores_by_seed=baseline.scores_by_seed,
             guardrails_by_seed=baseline.guardrails_by_seed,
             guardrails_passed=baseline.guardrails_passed,
+            gain_vs_baseline=0.0,
         )
-        elig_cands = [
-            ShortlistCandidate(
-                value=m.config[lev.name],
-                mean_primary=m.mean_primary,
-                oriented_mean_primary=m.oriented_mean_primary,
-                trial_ordinal=m.trial_ordinal,
-                source_id=m.source_id,
-                scores_by_seed=m.scores_by_seed,
-                guardrails_by_seed=m.guardrails_by_seed,
-                guardrails_passed=m.guardrails_passed,
+        elig_cands = []
+        for m in eligible:
+            deltas = paired_deltas(
+                m.scores_by_seed,
+                baseline.scores_by_seed,
+                self.decl.seeds,
+                self.decl.direction,
             )
-            for m in eligible
-        ]
+            gain_vs_base, _ = compute_gain_and_spread(deltas)
+            elig_cands.append(
+                ShortlistCandidate(
+                    value=m.config[lev.name],
+                    mean_primary=m.mean_primary,
+                    oriented_mean_primary=m.oriented_mean_primary,
+                    trial_ordinal=m.trial_ordinal,
+                    source_id=m.source_id,
+                    scores_by_seed=m.scores_by_seed,
+                    guardrails_by_seed=m.guardrails_by_seed,
+                    guardrails_passed=m.guardrails_passed,
+                    gain_vs_baseline=gain_vs_base,
+                )
+            )
         entries = rank_shortlist(elig_cands, base_cand, k=self.decl.shortlist_k)
+        lever_influence = compute_lever_influence(
+            entries,
+            baseline.scores_by_seed,
+            self.decl.seeds,
+            self.decl.direction,
+        )
 
         self.store.append(
             "shortlist",
@@ -1605,12 +1666,14 @@ class EvalLoopController:
                 "loop_id": loop_id,
                 "lever_name": lev.name,
                 "k": self.decl.shortlist_k,
+                "influence": lever_influence,
                 "entries": [
                     {
                         "rank": e.rank,
                         "value": e.value,
                         "mean_primary": e.mean_primary,
                         "oriented_mean_primary": e.oriented_mean_primary,
+                        "gain_vs_baseline": e.gain_vs_baseline,
                         "trial_ordinal": e.trial_ordinal,
                         "source_id": e.source_id,
                         "is_baseline": e.is_baseline,
@@ -1714,11 +1777,48 @@ class EvalLoopController:
         ls: dict[str, Any],
     ) -> Measurement:
         loop_id = "combination"
-        lever_names = [lev.name for lev in self.decl.levers]
+        all_lever_names = [lev.name for lev in self.decl.levers]
+        influences = {
+            name: compute_lever_influence(
+                shortlists.get(name, []),
+                baseline.scores_by_seed,
+                self.decl.seeds,
+                self.decl.direction,
+            )
+            for name in all_lever_names
+        }
+        max_influence, influence_decisions, lever_names = select_influential_levers(
+            all_lever_names,
+            influences,
+            self.decl.combination_min_influence_share,
+        )
         search_space_size = count_combination_search_space(
             shortlists, lever_names, self.decl.baseline_config
         )
         baseline_key = canonical_json(self.decl.baseline_config)
+
+        if not ls.get("started"):
+            self.store.append(
+                "loop_start",
+                {
+                    "loop_id": loop_id,
+                    "loop_kind": "combination",
+                    "strategy": "gain_sum_then_rank_sum",
+                    "combination_min_influence_share": self.decl.combination_min_influence_share,
+                    "max_influence": max_influence,
+                    "lever_influences": [
+                        {
+                            "lever_name": d.lever_name,
+                            "influence": d.influence,
+                            "share": d.share,
+                            "included": d.included,
+                        }
+                        for d in influence_decisions
+                    ],
+                    "included_levers": lever_names,
+                    "search_space_size": search_space_size,
+                },
+            )
 
         trials_used: int = ls["trials_used"]
         miss_streak: int = ls["miss_streak"]
@@ -1733,7 +1833,7 @@ class EvalLoopController:
                 {
                     "loop_id": loop_id,
                     "loop_kind": "combination",
-                    "strategy": "rank_sum_then_lexicographic",
+                    "strategy": "gain_sum_then_rank_sum",
                     "stop_reason": "nothing_to_search",
                     "trials_used": 0,
                     "evaluated_tuples": 0,
@@ -1848,6 +1948,7 @@ class EvalLoopController:
                     "loop_kind": "combination",
                     "rank_tuple": list(cand.rank_tuple),
                     "rank_sum": cand.rank_sum,
+                    "gain_sum": cand.gain_sum,
                     "source_ids": cand.source_ids,
                     "trial_ordinal": trials_used,
                     "global_ordinal": self._total_trials_used,
@@ -1928,6 +2029,7 @@ class EvalLoopController:
                         "loop_kind": "combination",
                         "rank_tuple": list(cand.rank_tuple),
                         "rank_sum": cand.rank_sum,
+                        "gain_sum": cand.gain_sum,
                         "trial_ordinal": trials_used,
                         "global_ordinal": self._total_trials_used,
                         "plan_revision": self._plan_revision,
@@ -1997,7 +2099,7 @@ class EvalLoopController:
             {
                 "loop_id": loop_id,
                 "loop_kind": "combination",
-                "strategy": "rank_sum_then_lexicographic",
+                "strategy": "gain_sum_then_rank_sum",
                 "stop_reason": stop_reason,
                 "trials_used": trials_used,
                 "evaluated_tuples": measured_count,

@@ -186,6 +186,7 @@ class ShortlistCandidate:
     scores_by_seed: dict[int, float]
     guardrails_by_seed: dict[int, dict[str, float]]
     guardrails_passed: bool
+    gain_vs_baseline: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -201,6 +202,7 @@ class ShortlistEntry:
     is_baseline: bool
     scores_by_seed: dict[int, float]
     guardrails_by_seed: dict[int, dict[str, float]]
+    gain_vs_baseline: float = 0.0
 
 
 def rank_shortlist(
@@ -238,6 +240,7 @@ def rank_shortlist(
     for idx, cand in enumerate(kept, start=1):
         val_key = canonical_json(cand.value)
         kept_keys.add(val_key)
+        is_base = val_key == baseline_key and cand.source_id == "baseline"
         entries.append(
             ShortlistEntry(
                 rank=idx,
@@ -246,9 +249,10 @@ def rank_shortlist(
                 oriented_mean_primary=cand.oriented_mean_primary,
                 trial_ordinal=cand.trial_ordinal,
                 source_id=cand.source_id,
-                is_baseline=(val_key == baseline_key and cand.source_id == "baseline"),
+                is_baseline=is_base,
                 scores_by_seed=cand.scores_by_seed,
                 guardrails_by_seed=cand.guardrails_by_seed,
+                gain_vs_baseline=0.0 if is_base else float(cand.gain_vs_baseline),
             )
         )
 
@@ -264,10 +268,90 @@ def rank_shortlist(
                 is_baseline=True,
                 scores_by_seed=baseline.scores_by_seed,
                 guardrails_by_seed=baseline.guardrails_by_seed,
+                gain_vs_baseline=0.0,
             )
         )
 
     return entries
+
+
+def _entry_gain(entry: ShortlistEntry) -> float:
+    """Return an entry's gain over baseline (baseline entries contribute 0)."""
+    return 0.0 if entry.is_baseline else float(entry.gain_vs_baseline)
+
+
+def compute_lever_influence(
+    entries: list[ShortlistEntry],
+    baseline_scores_by_seed: dict[int, float],
+    seeds: list[int],
+    direction: str,
+) -> float:
+    """Return a lever's influence: paired-delta gain over baseline of its rank-1 eligible setting.
+
+    A lever whose shortlist holds only the baseline has influence 0.0.
+    """
+    if not entries:
+        return 0.0
+    top = sorted(entries, key=lambda e: e.rank)[0]
+    if top.is_baseline:
+        return 0.0
+    deltas = paired_deltas(top.scores_by_seed, baseline_scores_by_seed, seeds, direction)
+    gain, _ = compute_gain_and_spread(deltas)
+    return float(gain)
+
+
+@dataclass(frozen=True)
+class LeverInfluenceDecision:
+    """Influence screening decision for one lever entering combination search."""
+
+    lever_name: str
+    influence: float
+    share: float
+    included: bool
+
+
+def select_influential_levers(
+    lever_names: list[str],
+    influences: dict[str, float],
+    min_influence_share: float,
+) -> tuple[float, list[LeverInfluenceDecision], list[str]]:
+    """Screen levers by share of max_influence.
+
+    A lever with influence below min_influence_share * max_influence is fixed at baseline
+    and excluded. If max_influence is 0, no lever enters.
+    Returns (max_influence, decisions_in_declared_order, included_lever_names).
+    """
+    max_influence = max((float(influences.get(name, 0.0)) for name in lever_names), default=0.0)
+    if max_influence <= 0.0:
+        decisions = [
+            LeverInfluenceDecision(
+                lever_name=name,
+                influence=float(influences.get(name, 0.0)),
+                share=0.0,
+                included=False,
+            )
+            for name in lever_names
+        ]
+        return 0.0, decisions, []
+
+    threshold = min_influence_share * max_influence
+    decisions = []
+    included_names: list[str] = []
+    for name in lever_names:
+        infl = float(influences.get(name, 0.0))
+        share = round(infl / max_influence, 4)
+        included = infl > 0.0 and infl >= threshold
+        decisions.append(
+            LeverInfluenceDecision(
+                lever_name=name,
+                influence=infl,
+                share=share,
+                included=included,
+            )
+        )
+        if included:
+            included_names.append(name)
+    return max_influence, decisions, included_names
 
 
 @dataclass(frozen=True)
@@ -278,6 +362,7 @@ class CombinationCandidate:
     rank_sum: int
     config: dict[str, Any]
     source_ids: dict[str, str]
+    gain_sum: float = 0.0
 
 
 def count_combination_search_space(
@@ -322,9 +407,10 @@ def build_combination_candidate(
         return None
 
     ranks: list[int] = []
+    gains: list[float] = []
     source_ids: dict[str, str] = {}
     for name in lever_names:
-        entries = sorted(shortlists.get(name, []), key=lambda e: e.rank)
+        entries = sorted(shortlists.get(name, []), key=lambda e: (-_entry_gain(e), e.rank))
         target_key = canonical_json(config[name])
         matched: ShortlistEntry | None = None
         for entry in entries:
@@ -334,6 +420,7 @@ def build_combination_candidate(
         if matched is None:
             return None
         ranks.append(matched.rank)
+        gains.append(_entry_gain(matched))
         source_ids[name] = matched.source_id
 
     rank_tuple = tuple(ranks)
@@ -342,6 +429,7 @@ def build_combination_candidate(
         rank_sum=sum(rank_tuple),
         config=dict(config),
         source_ids=source_ids,
+        gain_sum=math.fsum(gains),
     )
 
 
@@ -352,14 +440,18 @@ def iter_combination_tuples(
 ) -> Iterator[CombinationCandidate]:
     """Lazily yield ordered distinct non-baseline combination tuples from lever shortlists.
 
-    Order by increasing sum of 1-based shortlist ranks, then lexicographically by rank tuple.
-    Skip duplicates and the full baseline configuration. Uses a min-heap over index tuples so
-    the full Cartesian product is never materialized up front.
+    Order by decreasing sum of each chosen entry's gain over the baseline (a baseline entry
+    contributes 0), breaking ties by increasing sum of 1-based shortlist ranks, then
+    lexicographically by rank tuple. Skip duplicates and the full baseline configuration.
+    Uses a min-heap over index tuples so the full Cartesian product is never materialized.
     """
     if not lever_names:
         return
 
-    sorted_lists = [sorted(shortlists[name], key=lambda e: e.rank) for name in lever_names]
+    sorted_lists = [
+        sorted(shortlists[name], key=lambda e: (-_entry_gain(e), e.rank))
+        for name in lever_names
+    ]
     if any(not lst for lst in sorted_lists):
         return
 
@@ -368,16 +460,17 @@ def iter_combination_tuples(
     seen_keys: set[str] = {baseline_key}
 
     start_idx = (0,) * num_levers
+    start_gain_sum = math.fsum(_entry_gain(sorted_lists[i][0]) for i in range(num_levers))
     start_ranks = tuple(sorted_lists[i][0].rank for i in range(num_levers))
     start_sum = sum(start_ranks)
 
-    heap: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = [
-        (start_sum, start_ranks, start_idx)
+    heap: list[tuple[float, int, tuple[int, ...], tuple[int, ...], float]] = [
+        (-round(start_gain_sum, 12), start_sum, start_ranks, start_idx, start_gain_sum)
     ]
     visited: set[tuple[int, ...]] = {start_idx}
 
     while heap:
-        r_sum, r_tuple, idx_tuple = heapq.heappop(heap)
+        _, r_sum, r_tuple, idx_tuple, g_sum = heapq.heappop(heap)
 
         cfg = dict(baseline_config)
         source_ids: dict[str, str] = {}
@@ -394,6 +487,7 @@ def iter_combination_tuples(
                 rank_sum=r_sum,
                 config=cfg,
                 source_ids=source_ids,
+                gain_sum=g_sum,
             )
 
         for j in range(num_levers):
@@ -402,10 +496,22 @@ def iter_combination_tuples(
                 nxt_idx = idx_tuple[:j] + (next_pos,) + idx_tuple[j + 1 :]
                 if nxt_idx not in visited:
                     visited.add(nxt_idx)
-                    new_rank = sorted_lists[j][next_pos].rank
-                    nxt_ranks = r_tuple[:j] + (new_rank,) + r_tuple[j + 1 :]
-                    nxt_sum = r_sum - r_tuple[j] + new_rank
-                    heapq.heappush(heap, (nxt_sum, nxt_ranks, nxt_idx))
+                    new_entry = sorted_lists[j][next_pos]
+                    nxt_ranks = r_tuple[:j] + (new_entry.rank,) + r_tuple[j + 1 :]
+                    nxt_sum = r_sum - r_tuple[j] + new_entry.rank
+                    nxt_gain_sum = math.fsum(
+                        _entry_gain(sorted_lists[i][nxt_idx[i]]) for i in range(num_levers)
+                    )
+                    heapq.heappush(
+                        heap,
+                        (
+                            -round(nxt_gain_sum, 12),
+                            nxt_sum,
+                            nxt_ranks,
+                            nxt_idx,
+                            nxt_gain_sum,
+                        ),
+                    )
 
 
 def generate_combination_tuples(

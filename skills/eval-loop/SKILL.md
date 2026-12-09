@@ -64,6 +64,8 @@ python3 <launcher> run \
 
 Omit `--advice` if Tech Council advice is unavailable. The controller records the unavailable reason and continues with the local plan.
 
+Before combination search, the controller drops levers whose rank-1 eligible gain over baseline is below `combination_min_influence_share` (default `0.25`) of the strongest lever, fixing them at baseline. Included levers are searched lazily in decreasing order of gain sum, breaking ties by rank sum and rank tuple.
+
 ## Reading the record and report
 
 Every run writes three files inside `--run-dir`:

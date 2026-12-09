@@ -129,6 +129,7 @@ An experiment declaration is a JSON file passed via `--experiment`. Paths in the
   "shortlist_k": 3,
   "loop_cap": 10,
   "combination_cap": 10,
+  "combination_min_influence_share": 0.25,
   "miss_threshold": 3,
   "max_total_trials": 30,
   "cost_ceiling": null,
@@ -160,6 +161,7 @@ Field reference and defaults:
 | `shortlist_k` | No | `3` | Maximum eligible settings kept per lever. Must be `2` or `3`. |
 | `loop_cap` | No | `10` | Positive integer trial slot cap for each lever loop. |
 | `combination_cap` | No | `10` | Positive integer trial slot cap for the combination loop. |
+| `combination_min_influence_share` | No | `0.25` | Number in `[0, 1)`. Levers whose influence is below this share of the strongest lever stay fixed at baseline in combination search. |
 | `miss_threshold` | No | `3` | Consecutive misses before pausing for replanning. |
 | `max_total_trials` | No | `loop_cap * len(levers) + combination_cap` | Run-level trial slot cap across all loops. |
 | `cost_ceiling` | No | `null` | Optional positive hard cost ceiling. Requires `cost_bound_per_repeat` or `cost_bound_per_eval` in `harness`. |
@@ -297,7 +299,8 @@ Event types:
 - `error`: harness error or interrupted reservation that consumed its slot and counted as a miss.
 - `pause`: recorded when a loop reaches `miss_threshold` with budget and candidates remaining.
 - `replan`: new plan revision with adopted and declined advice and the updated untried queue.
-- `shortlist`: ranked eligible settings retained for a lever loop.
+- `shortlist`: ranked eligible settings retained for a lever loop, along with each lever's influence.
+- `loop_start`: combination loop setup with strategy (`gain_sum_then_rank_sum`), per-lever influence, share of `max_influence`, inclusion decisions, and search space size.
 - `loop_stop`: loop summary with `stop_reason`, `trials_used`, and combination coverage.
 - `freeze`: selected configuration, its digest, source trial ID, and tuning winner.
 - `holdout_open`: verified holdout digest, prior-use status (`fresh` or `previously_seen`), and history scope.
@@ -365,10 +368,10 @@ How to read this event: on a fresh holdout, the frozen candidate scored `117.0` 
 - **Gain, spread, and `min_gain`**: Pair primary scores by seed against the reference. Compute oriented delta as `candidate - reference` for `maximize`, or `reference - candidate` for `minimize`. `gain` is the mean of those deltas. `spread` is `max(deltas) - min(deltas)` (zero for one repeat). A comparison is meaningful only if every guardrail passes on every seed, `gain >= min_gain`, and `gain > spread`. Equality at `min_gain` passes. Equality at `spread` fails.
 - **Eligibility vs promotion**: In a lever loop, a setting is eligible for the shortlist if it meaningfully beats the original tuning baseline. It promotes and resets the miss streak only if it meaningfully beats the current loop incumbent. An eligible runner-up still increments the miss streak.
 - **Shortlist**: Keep up to `shortlist_k` (2 or 3) distinct eligible settings per lever, ranked by oriented mean primary score and then earliest trial on exact ties. If fewer than `shortlist_k` qualify, append the original baseline setting once. Never pad with failed or unmeasured settings.
-- **Combination order**: Build tuples from shortlisted settings in declared lever order. Order tuples by increasing sum of one-based shortlist ranks, then lexicographically by rank tuple. Skip duplicates and the full baseline configuration.
+- **Lever influence and combination order**: After each lever loop, the lever's influence is the oriented paired-delta gain over the original baseline of its rank-1 eligible shortlist setting (0 if the shortlist holds only baseline). Let `max_influence` be the largest lever influence. Any lever with influence below `combination_min_influence_share * max_influence` (default `0.25`) is fixed at baseline and excluded from combination search; if `max_influence` is 0, the combination loop is skipped. Over the included levers, tuples are generated lazily by largest sum of chosen entry gains over baseline (a baseline entry contributes 0), breaking ties by increasing rank sum and then lexicographically by rank tuple (`gain_sum_then_rank_sum`). Duplicates and the full baseline configuration are skipped.
 - **Caps**: Each lever loop has its own `loop_cap` (default 10). The combination loop has its own `combination_cap` (default 10). `max_total_trials` bounds total trials across all loops. Baseline, advice, freeze, and holdout evaluations do not consume trial slots.
 - **Misses**: Every non-promoting completed trial or harness error increments `miss_streak`. Reaching `miss_threshold` (default 3) pauses the loop if budget and candidates remain. Reaching the loop cap or exhausting candidates stops the loop before any pause.
-- **Replanning scope**: A lever-loop replan may only change untried values or their order for that lever. A combination-loop replan may only reorder or select untried shortlisted tuples. Changing baseline, levers, metrics, guardrails, seeds, scorer, data, or caps is rejected.
+- **Replanning scope**: A lever-loop replan may only change untried values or their order for that lever. A combination-loop replan may only reorder or select untried shortlisted tuples over the included levers (excluded weak levers stay at baseline). Changing baseline, levers, metrics, guardrails, seeds, scorer, data, or caps is rejected.
 - **Freeze**: After tuning stops, the controller freezes the promoted combination incumbent (or baseline if no combination promoted) before opening the holdout.
 - **Holdout**: Preflight verifies tuning and holdout manifests are disjoint by case ID and canonical content hash. The controller verifies the pinned holdout digest when opening, scores baseline and frozen candidate on identical seeds and scorer pins, and forbids further tuning afterward.
 - **Previously seen**: The controller logs every opened holdout digest in `holdout-history.jsonl`. Reusing a digest marks the run `previously_seen` and `exploratory`, retaining baseline instead of recommending the candidate.
