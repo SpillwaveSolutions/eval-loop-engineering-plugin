@@ -64,7 +64,18 @@ python3 <launcher> run \
 
 Omit `--advice` if Tech Council advice is unavailable. The controller records the unavailable reason and continues with the local plan.
 
-Before combination search, the controller drops levers whose rank-1 eligible gain over baseline is below `combination_min_influence_share` (default `0.25`) of the strongest lever, fixing them at baseline. Included levers are searched lazily in decreasing order of gain sum, breaking ties by rank sum and rank tuple.
+Before combination search, the controller computes a default suggestion that drops levers whose rank-1 eligible gain over baseline is below `combination_min_influence_share` (default `0.25`) of the strongest lever and orders tuples lazily by decreasing gain sum, breaking ties by rank sum and rank tuple.
+
+## Combination plan
+
+The 25% influence rule and gain-sum order are a default suggestion, not a fixed rule. You decide the combination plan when you know something about the system (incompatible settings, lever dependencies, or evaluation cost):
+
+1. Run with `--stop-at combination-plan` so the controller finishes the baseline and lever loops, appends a `combination_checkpoint` event, writes `report.json` with `status: "awaiting_combination_plan"`, and exits 0.
+2. Read the `combination_checkpoint` event (lever influence table, shortlists, and default plan) in `events.jsonl` or `report.json`.
+3. Write a `combination_plan` section in the advice file with a required `reason` and optional `levers`, `exclude`, and `order` fields.
+4. Resume by running `run` again on the same `--run-dir` without `--stop-at`, passing the updated advice file.
+
+The controller still enforces all hard limits: tuples use only shortlisted values, levers must have at least one eligible setting, caps and cost ceilings stay fixed, and holdout opens once after freeze. Invalid parts of `combination_plan` are declined with reasons while valid parts still apply.
 
 ## Reading the record and report
 

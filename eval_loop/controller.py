@@ -37,9 +37,12 @@ from .rules import (
     compute_gain_and_spread,
     compute_lever_influence,
     count_combination_search_space,
+    count_excluded_combination_tuples,
     evaluate_comparison,
+    generate_combination_tuples,
+    is_excluded_config,
     is_finite_number,
-    iter_combination_tuples,
+    iter_planned_combination_tuples,
     oriented_mean,
     paired_deltas,
     rank_shortlist,
@@ -775,6 +778,8 @@ class EvalLoopController:
             "baseline_error": None,
             "has_initial_plan": False,
             "shortlists": {},  # lever_name -> list[ShortlistEntry]
+            "combination_checkpoint": None,
+            "combination_plan": None,
             "completed_loops": set(),
             "loop_stop_incumbent_ids": {},  # loop_id -> incumbent_id
             "results_by_source_id": {},  # source_id -> Measurement
@@ -916,6 +921,10 @@ class EvalLoopController:
                         )
                     )
                 state["shortlists"][lname] = entries
+            elif et == "combination_checkpoint":
+                state["combination_checkpoint"] = ev
+            elif et == "combination_plan":
+                state["combination_plan"] = ev
             elif et == "loop_start":
                 lid = ev["loop_id"]
                 ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
@@ -973,8 +982,10 @@ class EvalLoopController:
             "started": False,
         }
 
-    def run(self) -> dict[str, Any]:
+    def run(self, *, stop_at: str | None = None) -> dict[str, Any]:
         """Execute (or resume) the full evaluation loop and return the generated report dict."""
+        if stop_at is not None and stop_at != "combination-plan":
+            raise DeclarationError(f"Unsupported stop_at target: {stop_at!r}")
         state = self._reconstruct_state()
 
         # Reconcile any unfinished reservations before proceeding.
@@ -1223,11 +1234,28 @@ class EvalLoopController:
                 ):
                     best_lever_winner = lever_inc
 
+        # 4b. Optional checkpoint before combination search
+        if stop_at == "combination-plan":
+            combo_started = state["loop_states"].get("combination", {}).get("started", False)
+            if (
+                "combination" not in state["completed_loops"]
+                and not combo_started
+                and state["combination_checkpoint"] is None
+            ):
+                self._emit_combination_checkpoint(shortlists, baseline)
+            return generate_report_files(self.run_dir)
+
         # 5. Combination loop
         combo_incumbent: Measurement = baseline
         if "combination" not in state["completed_loops"]:
             ls = state["loop_states"].get("combination", self._empty_loop_state())
-            combo_incumbent = self._run_combination_loop(shortlists, baseline, ls)
+            combo_incumbent = self._run_combination_loop(
+                shortlists,
+                baseline,
+                ls,
+                existing_plan=state["combination_plan"],
+                has_checkpoint=state["combination_checkpoint"] is not None,
+            )
         else:
             ls = state["loop_states"].get("combination", self._empty_loop_state())
             if ls["incumbent"] is not None:
@@ -1770,13 +1798,12 @@ class EvalLoopController:
         )
         return new_queue
 
-    def _run_combination_loop(
+    def _compute_default_combination_summary(
         self,
         shortlists: dict[str, list[ShortlistEntry]],
         baseline: Measurement,
-        ls: dict[str, Any],
-    ) -> Measurement:
-        loop_id = "combination"
+    ) -> dict[str, Any]:
+        """Compute per-lever influence screening and the default combination plan suggestion."""
         all_lever_names = [lev.name for lev in self.decl.levers]
         influences = {
             name: compute_lever_influence(
@@ -1787,38 +1814,359 @@ class EvalLoopController:
             )
             for name in all_lever_names
         }
-        max_influence, influence_decisions, lever_names = select_influential_levers(
+        max_influence, influence_decisions, default_included_levers = select_influential_levers(
             all_lever_names,
             influences,
             self.decl.combination_min_influence_share,
         )
-        search_space_size = count_combination_search_space(
-            shortlists, lever_names, self.decl.baseline_config
+        default_search_space_size = count_combination_search_space(
+            shortlists, default_included_levers, self.decl.baseline_config
         )
+        first_10 = generate_combination_tuples(
+            shortlists,
+            default_included_levers,
+            self.decl.baseline_config,
+            limit=10,
+        )
+        default_plan = {
+            "included_levers": list(default_included_levers),
+            "strategy": "gain_sum_then_rank_sum",
+            "search_space_size": default_search_space_size,
+            "first_tuples": [
+                {
+                    "config": dict(c.config),
+                    "gain_sum": c.gain_sum,
+                    "rank_sum": c.rank_sum,
+                    "rank_tuple": list(c.rank_tuple),
+                }
+                for c in first_10
+            ],
+        }
+        return {
+            "all_lever_names": all_lever_names,
+            "influences": influences,
+            "max_influence": max_influence,
+            "influence_decisions": influence_decisions,
+            "default_included_levers": default_included_levers,
+            "default_search_space_size": default_search_space_size,
+            "default_plan": default_plan,
+        }
+
+    def _emit_combination_checkpoint(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        baseline: Measurement,
+    ) -> dict[str, Any]:
+        """Append the combination_checkpoint event summarizing lever shortlists and default plan."""
+        summary = self._compute_default_combination_summary(shortlists, baseline)
+        lev_by_name = {lev.name: lev for lev in self.decl.levers}
+        checkpoint_levers = [
+            {
+                "name": d.lever_name,
+                "baseline": lev_by_name[d.lever_name].baseline,
+                "shortlist": [
+                    {
+                        "value": e.value,
+                        "rank": e.rank,
+                        "mean_primary": e.mean_primary,
+                        "gain_vs_baseline": e.gain_vs_baseline,
+                        "is_baseline": e.is_baseline,
+                    }
+                    for e in shortlists.get(d.lever_name, [])
+                ],
+                "influence": d.influence,
+                "share": d.share,
+                "default_included": d.included,
+            }
+            for d in summary["influence_decisions"]
+        ]
+        return self.store.append(
+            "combination_checkpoint",
+            {
+                "levers": checkpoint_levers,
+                "max_influence": summary["max_influence"],
+                "combination_min_influence_share": self.decl.combination_min_influence_share,
+                "default_plan": summary["default_plan"],
+            },
+        )
+
+    def _resolve_combination_plan(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        baseline: Measurement,
+        *,
+        existing_plan: dict[str, Any] | None,
+        has_checkpoint: bool,
+    ) -> dict[str, Any]:
+        """Resolve the active combination plan (agent or default) and emit combination_plan if needed."""
+        summary = self._compute_default_combination_summary(shortlists, baseline)
+        all_lever_names: list[str] = summary["all_lever_names"]
+        default_included_levers: list[str] = summary["default_included_levers"]
+        default_plan: dict[str, Any] = summary["default_plan"]
+        baseline_key = canonical_json(self.decl.baseline_config)
+
+        if existing_plan is not None:
+            chosen_levers = list(existing_plan.get("levers", default_included_levers))
+            applied_excludes = [dict(p) for p in existing_plan.get("exclude", [])]
+            explicit_order_cands: list[CombinationCandidate] = []
+            for cfg in existing_plan.get("order", []):
+                if not isinstance(cfg, dict):
+                    continue
+                cand = build_combination_candidate(
+                    cfg, shortlists, chosen_levers, self.decl.baseline_config
+                )
+                if cand is not None:
+                    explicit_order_cands.append(cand)
+            search_space_size = count_combination_search_space(
+                shortlists, chosen_levers, self.decl.baseline_config
+            )
+            excluded_count = (
+                count_excluded_combination_tuples(
+                    shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
+                )
+                if applied_excludes
+                else 0
+            )
+            return {
+                "summary": summary,
+                "lever_names": chosen_levers,
+                "applied_excludes": applied_excludes,
+                "explicit_order_cands": explicit_order_cands,
+                "search_space_size": search_space_size,
+                "excluded_count": excluded_count,
+                "plan_active": True,
+            }
+
+        plan_adv = self.advisor.get_combination_plan()
+        if plan_adv is None:
+            chosen_levers = list(default_included_levers)
+            applied_excludes = []
+            explicit_order_cands = []
+            declined_parts: list[dict[str, Any]] = []
+            source = "default"
+            plan_reason: str | None = None
+            emit_plan = has_checkpoint
+        else:
+            source = "agent"
+            plan_reason = plan_adv.reason
+            emit_plan = True
+            declined_parts = []
+            all_lever_set = set(all_lever_names)
+            shortlist_keys_by_lever = {
+                name: {canonical_json(e.value) for e in shortlists.get(name, [])}
+                for name in all_lever_names
+            }
+            has_eligible = {
+                name: any(not e.is_baseline for e in shortlists.get(name, []))
+                for name in all_lever_names
+            }
+
+            if plan_adv.levers is None:
+                chosen_levers = list(default_included_levers)
+            elif len(plan_adv.levers) == 0:
+                chosen_levers = []
+            else:
+                valid_levers: list[str] = []
+                seen_levers: set[str] = set()
+                for lname in plan_adv.levers:
+                    if lname not in all_lever_set:
+                        declined_parts.append(
+                            {
+                                "part": "levers",
+                                "item": lname,
+                                "reason": f"Unknown lever {lname!r}",
+                            }
+                        )
+                        continue
+                    if not has_eligible[lname]:
+                        declined_parts.append(
+                            {
+                                "part": "levers",
+                                "item": lname,
+                                "reason": f"Lever {lname!r} has no eligible setting",
+                            }
+                        )
+                        continue
+                    if lname not in seen_levers:
+                        seen_levers.add(lname)
+                        valid_levers.append(lname)
+                chosen_levers = valid_levers if valid_levers else list(default_included_levers)
+
+            applied_excludes = []
+            for pat in plan_adv.exclude or []:
+                bad_reason: str | None = None
+                for k, v in pat.items():
+                    if k not in all_lever_set:
+                        bad_reason = f"Unknown lever {k!r} in exclude pattern"
+                        break
+                    if canonical_json(v) not in shortlist_keys_by_lever[k]:
+                        bad_reason = f"Value {v!r} is not in lever {k!r} shortlist"
+                        break
+                if bad_reason is not None:
+                    declined_parts.append(
+                        {
+                            "part": "exclude",
+                            "item": dict(pat),
+                            "reason": bad_reason,
+                        }
+                    )
+                else:
+                    applied_excludes.append(dict(pat))
+
+            explicit_order_cands = []
+            seen_order_keys: set[str] = set()
+            chosen_lever_set = set(chosen_levers)
+            for entry in plan_adv.order or []:
+                bad_reason = None
+                for k, v in entry.items():
+                    if k not in all_lever_set:
+                        bad_reason = f"Unknown lever {k!r} in order entry"
+                        break
+                    if k not in chosen_lever_set:
+                        if canonical_json(v) != canonical_json(self.decl.baseline_config[k]):
+                            bad_reason = (
+                                f"Lever {k!r} is not in the combination plan lever set"
+                            )
+                            break
+                    elif canonical_json(v) not in shortlist_keys_by_lever[k]:
+                        bad_reason = f"Value {v!r} is not in lever {k!r} shortlist"
+                        break
+                if bad_reason is not None:
+                    declined_parts.append(
+                        {
+                            "part": "order",
+                            "item": dict(entry),
+                            "reason": bad_reason,
+                        }
+                    )
+                    continue
+
+                full_cfg = dict(self.decl.baseline_config)
+                full_cfg.update(entry)
+                if canonical_json(full_cfg) == baseline_key:
+                    declined_parts.append(
+                        {
+                            "part": "order",
+                            "item": dict(entry),
+                            "reason": "Order entry cannot be the full baseline configuration",
+                        }
+                    )
+                    continue
+
+                cand = build_combination_candidate(
+                    full_cfg, shortlists, chosen_levers, self.decl.baseline_config
+                )
+                if cand is None:
+                    declined_parts.append(
+                        {
+                            "part": "order",
+                            "item": dict(entry),
+                            "reason": "Order entry is not a valid shortlisted combination tuple",
+                        }
+                    )
+                    continue
+
+                if applied_excludes and is_excluded_config(cand.config, applied_excludes):
+                    declined_parts.append(
+                        {
+                            "part": "order",
+                            "item": dict(entry),
+                            "reason": "Order entry matches an exclude pattern",
+                        }
+                    )
+                    continue
+
+                cfg_key = canonical_json(cand.config)
+                if cfg_key not in seen_order_keys:
+                    seen_order_keys.add(cfg_key)
+                    explicit_order_cands.append(cand)
+
+        search_space_size = count_combination_search_space(
+            shortlists, chosen_levers, self.decl.baseline_config
+        )
+        excluded_count = (
+            count_excluded_combination_tuples(
+                shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
+            )
+            if applied_excludes
+            else 0
+        )
+
+        if emit_plan:
+            self.store.append(
+                "combination_plan",
+                {
+                    "source": source,
+                    "reason": plan_reason,
+                    "levers": list(chosen_levers),
+                    "exclude": applied_excludes,
+                    "order": [dict(c.config) for c in explicit_order_cands],
+                    "declined": declined_parts,
+                    "search_space_size": search_space_size,
+                    "excluded_tuples": excluded_count,
+                    "default_plan": default_plan,
+                },
+            )
+
+        return {
+            "summary": summary,
+            "lever_names": chosen_levers,
+            "applied_excludes": applied_excludes,
+            "explicit_order_cands": explicit_order_cands,
+            "search_space_size": search_space_size,
+            "excluded_count": excluded_count,
+            "plan_active": emit_plan,
+        }
+
+    def _run_combination_loop(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        baseline: Measurement,
+        ls: dict[str, Any],
+        *,
+        existing_plan: dict[str, Any] | None = None,
+        has_checkpoint: bool = False,
+    ) -> Measurement:
+        loop_id = "combination"
+        resolved = self._resolve_combination_plan(
+            shortlists,
+            baseline,
+            existing_plan=existing_plan,
+            has_checkpoint=has_checkpoint,
+        )
+        summary = resolved["summary"]
+        max_influence = summary["max_influence"]
+        influence_decisions = summary["influence_decisions"]
+        lever_names: list[str] = resolved["lever_names"]
+        applied_excludes: list[dict[str, Any]] = resolved["applied_excludes"]
+        explicit_order_cands: list[CombinationCandidate] = resolved["explicit_order_cands"]
+        search_space_size: int = resolved["search_space_size"]
+        excluded_count: int = resolved["excluded_count"]
+        plan_active: bool = resolved["plan_active"]
         baseline_key = canonical_json(self.decl.baseline_config)
 
         if not ls.get("started"):
-            self.store.append(
-                "loop_start",
-                {
-                    "loop_id": loop_id,
-                    "loop_kind": "combination",
-                    "strategy": "gain_sum_then_rank_sum",
-                    "combination_min_influence_share": self.decl.combination_min_influence_share,
-                    "max_influence": max_influence,
-                    "lever_influences": [
-                        {
-                            "lever_name": d.lever_name,
-                            "influence": d.influence,
-                            "share": d.share,
-                            "included": d.included,
-                        }
-                        for d in influence_decisions
-                    ],
-                    "included_levers": lever_names,
-                    "search_space_size": search_space_size,
-                },
-            )
+            start_payload: dict[str, Any] = {
+                "loop_id": loop_id,
+                "loop_kind": "combination",
+                "strategy": "gain_sum_then_rank_sum",
+                "combination_min_influence_share": self.decl.combination_min_influence_share,
+                "max_influence": max_influence,
+                "lever_influences": [
+                    {
+                        "lever_name": d.lever_name,
+                        "influence": d.influence,
+                        "share": d.share,
+                        "included": d.included,
+                    }
+                    for d in influence_decisions
+                ],
+                "included_levers": lever_names,
+                "search_space_size": search_space_size,
+            }
+            if plan_active:
+                start_payload["excluded_tuples"] = excluded_count
+            self.store.append("loop_start", start_payload)
 
         trials_used: int = ls["trials_used"]
         miss_streak: int = ls["miss_streak"]
@@ -1828,21 +2176,21 @@ class EvalLoopController:
         measured_count: int = ls["measured_count"]
 
         if search_space_size == 0:
-            self.store.append(
-                "loop_stop",
-                {
-                    "loop_id": loop_id,
-                    "loop_kind": "combination",
-                    "strategy": "gain_sum_then_rank_sum",
-                    "stop_reason": "nothing_to_search",
-                    "trials_used": 0,
-                    "evaluated_tuples": 0,
-                    "search_space_size": 0,
-                    "coverage": None,
-                    "miss_streak": 0,
-                    "incumbent_id": "baseline",
-                },
-            )
+            stop_payload: dict[str, Any] = {
+                "loop_id": loop_id,
+                "loop_kind": "combination",
+                "strategy": "gain_sum_then_rank_sum",
+                "stop_reason": "nothing_to_search",
+                "trials_used": 0,
+                "evaluated_tuples": 0,
+                "search_space_size": 0,
+                "coverage": None,
+                "miss_streak": 0,
+                "incumbent_id": "baseline",
+            }
+            if plan_active:
+                stop_payload["excluded_tuples"] = excluded_count
+            self.store.append("loop_stop", stop_payload)
             return baseline
 
         remaining_cap = max(0, self.decl.combination_cap - trials_used)
@@ -1856,12 +2204,18 @@ class EvalLoopController:
                 )
                 if cand is None:
                     continue
+                if applied_excludes and is_excluded_config(cand.config, applied_excludes):
+                    continue
                 cfg_key = canonical_json(cand.config)
                 if cfg_key not in tried_config_keys and cfg_key != baseline_key:
                     queue_cands.append(cand)
         elif remaining_cap > 0:
-            for cand in iter_combination_tuples(
-                shortlists, lever_names, self.decl.baseline_config
+            for cand in iter_planned_combination_tuples(
+                shortlists,
+                lever_names,
+                self.decl.baseline_config,
+                explicit_order=explicit_order_cands,
+                exclude_patterns=applied_excludes,
             ):
                 cfg_key = canonical_json(cand.config)
                 if cfg_key in tried_config_keys:
@@ -1893,6 +2247,7 @@ class EvalLoopController:
                 tried_config_keys=tried_config_keys,
                 baseline_key=baseline_key,
                 trials_used=trials_used,
+                exclude_patterns=applied_excludes,
                 emit_pause=False,
             )
             miss_streak = 0
@@ -1913,6 +2268,7 @@ class EvalLoopController:
                 tried_config_keys=tried_config_keys,
                 baseline_key=baseline_key,
                 trials_used=trials_used,
+                exclude_patterns=applied_excludes,
                 emit_pause=True,
             )
             miss_streak = 0
@@ -2086,6 +2442,7 @@ class EvalLoopController:
                     tried_config_keys=tried_config_keys,
                     baseline_key=baseline_key,
                     trials_used=trials_used,
+                    exclude_patterns=applied_excludes,
                     emit_pause=True,
                 )
                 miss_streak = 0
@@ -2094,21 +2451,21 @@ class EvalLoopController:
                     break
 
         coverage = measured_count / search_space_size if search_space_size > 0 else None
-        self.store.append(
-            "loop_stop",
-            {
-                "loop_id": loop_id,
-                "loop_kind": "combination",
-                "strategy": "gain_sum_then_rank_sum",
-                "stop_reason": stop_reason,
-                "trials_used": trials_used,
-                "evaluated_tuples": measured_count,
-                "search_space_size": search_space_size,
-                "coverage": coverage,
-                "miss_streak": miss_streak,
-                "incumbent_id": incumbent.source_id,
-            },
-        )
+        final_stop_payload: dict[str, Any] = {
+            "loop_id": loop_id,
+            "loop_kind": "combination",
+            "strategy": "gain_sum_then_rank_sum",
+            "stop_reason": stop_reason,
+            "trials_used": trials_used,
+            "evaluated_tuples": measured_count,
+            "search_space_size": search_space_size,
+            "coverage": coverage,
+            "miss_streak": miss_streak,
+            "incumbent_id": incumbent.source_id,
+        }
+        if plan_active:
+            final_stop_payload["excluded_tuples"] = excluded_count
+        self.store.append("loop_stop", final_stop_payload)
         return incumbent
 
     def _handle_combination_pause(
@@ -2122,6 +2479,7 @@ class EvalLoopController:
         tried_config_keys: set[str],
         baseline_key: str,
         trials_used: int,
+        exclude_patterns: list[dict[str, Any]] | None = None,
         emit_pause: bool = True,
     ) -> list[CombinationCandidate]:
         loop_id = "combination"
@@ -2153,6 +2511,8 @@ class EvalLoopController:
                 cfg, shortlists, lever_names, self.decl.baseline_config
             )
             if cand is None:
+                return False
+            if exclude_patterns and is_excluded_config(cand.config, exclude_patterns):
                 return False
             built_by_key[canonical_json(cand.config)] = cand
             return True

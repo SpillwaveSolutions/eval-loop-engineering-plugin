@@ -529,3 +529,134 @@ def generate_combination_tuples(
         if limit is not None and len(ordered) >= limit:
             break
     return ordered
+
+
+def matches_exclude_pattern(config: dict[str, Any], pattern: dict[str, Any]) -> bool:
+    """Return True if config matches all key/value pairs of pattern."""
+    for key, val in pattern.items():
+        if key not in config:
+            return False
+        if canonical_json(config[key]) != canonical_json(val):
+            return False
+    return True
+
+
+def is_excluded_config(config: dict[str, Any], exclude_patterns: list[dict[str, Any]]) -> bool:
+    """Return True if config matches any exclude pattern."""
+    return any(matches_exclude_pattern(config, pat) for pat in exclude_patterns)
+
+
+def count_excluded_combination_tuples(
+    shortlists: dict[str, list[ShortlistEntry]],
+    lever_names: list[str],
+    baseline_config: dict[str, Any],
+    exclude_patterns: list[dict[str, Any]],
+) -> int:
+    """Count distinct non-baseline tuples in the lever_names search space matched by exclude_patterns."""
+    if not lever_names or not exclude_patterns:
+        return 0
+
+    distinct_keys_by_lever: dict[str, set[str]] = {}
+    for name in lever_names:
+        keys = {canonical_json(e.value) for e in shortlists.get(name, [])}
+        if not keys:
+            return 0
+        distinct_keys_by_lever[name] = keys
+
+    baseline_keys = {k: canonical_json(v) for k, v in baseline_config.items()}
+    all_contain_baseline = all(
+        baseline_keys[name] in distinct_keys_by_lever[name] for name in lever_names
+    )
+    lever_set = set(lever_names)
+
+    norm_patterns: list[dict[str, str]] = []
+    seen_patterns: set[str] = set()
+    for pat in exclude_patterns:
+        norm: dict[str, str] = {}
+        satisfiable = True
+        for k, v in pat.items():
+            v_key = canonical_json(v)
+            if k not in lever_set:
+                if k not in baseline_keys or v_key != baseline_keys[k]:
+                    satisfiable = False
+                    break
+            else:
+                if v_key not in distinct_keys_by_lever[k]:
+                    satisfiable = False
+                    break
+                norm[k] = v_key
+        if not satisfiable:
+            continue
+        if not norm:
+            return count_combination_search_space(shortlists, lever_names, baseline_config)
+        pat_sig = canonical_json(norm)
+        if pat_sig not in seen_patterns:
+            seen_patterns.add(pat_sig)
+            norm_patterns.append(norm)
+
+    if not norm_patterns:
+        return 0
+
+    def _count_single(constraint: dict[str, str]) -> int:
+        total = 1
+        matches_baseline = all_contain_baseline
+        for name in lever_names:
+            if name in constraint:
+                if constraint[name] != baseline_keys[name]:
+                    matches_baseline = False
+            else:
+                total *= len(distinct_keys_by_lever[name])
+        if matches_baseline:
+            total -= 1
+        return max(0, total)
+
+    def _dfs(idx: int, current: dict[str, str], sign: int) -> int:
+        acc = 0
+        for i in range(idx, len(norm_patterns)):
+            pat = norm_patterns[i]
+            conflict = False
+            merged = dict(current)
+            for k, v in pat.items():
+                if k in merged and merged[k] != v:
+                    conflict = True
+                    break
+                merged[k] = v
+            if conflict:
+                continue
+            acc += sign * _count_single(merged)
+            acc += _dfs(i + 1, merged, -sign)
+        return acc
+
+    return _dfs(0, {}, 1)
+
+
+def iter_planned_combination_tuples(
+    shortlists: dict[str, list[ShortlistEntry]],
+    lever_names: list[str],
+    baseline_config: dict[str, Any],
+    *,
+    explicit_order: list[CombinationCandidate] | None = None,
+    exclude_patterns: list[dict[str, Any]] | None = None,
+) -> Iterator[CombinationCandidate]:
+    """Lazily yield explicit_order tuples first, then default order, skipping excludes and duplicates."""
+    patterns = exclude_patterns or []
+    seen_keys: set[str] = {canonical_json(baseline_config)}
+
+    if explicit_order:
+        for cand in explicit_order:
+            cfg_key = canonical_json(cand.config)
+            if cfg_key in seen_keys:
+                continue
+            if patterns and is_excluded_config(cand.config, patterns):
+                continue
+            seen_keys.add(cfg_key)
+            yield cand
+
+    for cand in iter_combination_tuples(shortlists, lever_names, baseline_config):
+        cfg_key = canonical_json(cand.config)
+        if cfg_key in seen_keys:
+            continue
+        if patterns and is_excluded_config(cand.config, patterns):
+            continue
+        seen_keys.add(cfg_key)
+        yield cand

@@ -272,6 +272,47 @@ Pass `--advice path/to/advice.json` for recorded Tech Council input, or omit `--
 }
 ```
 
+### Combination plan (`combination_plan`)
+
+An advice file may include an optional `combination_plan` section so the agent running the experiment can decide which levers to combine, which incompatible tuples to skip, and which tuples to try first. To inspect lever results before writing the plan, run the controller with `--stop-at combination-plan`:
+
+```bash
+python3 scripts/eval_loop.py run \
+  --experiment path/to/experiment.json \
+  --advice path/to/advice.json \
+  --run-dir runs/<experiment-name>/run-001 \
+  --stop-at combination-plan
+```
+
+The controller runs the baseline and lever loops, appends a `combination_checkpoint` event (per-lever baseline, shortlist entries, influence, share, default inclusion, and the default plan with its first 10 tuples), writes `report.json` with `"status": "awaiting_combination_plan"`, and exits 0. Resume on the same `--run-dir` without `--stop-at` (a new or updated `--advice` file is allowed on resume because advice is not part of the declaration digest check). A second checkpoint event is never written on resume.
+
+```json
+{
+  "mode": "recorded",
+  "combination_plan": {
+    "reason": "Re-include lever B for known interaction with A, skip incompatible (A5, B2), and probe (A5, B1) first.",
+    "levers": ["A", "B"],
+    "exclude": [{"A": "A5", "B": "B2"}],
+    "order": [{"A": "A5", "B": "B1"}]
+  }
+}
+```
+
+Fields in `combination_plan`:
+
+- `reason` (required): non-empty string explaining the plan. A missing or empty `reason` or wrong JSON shape fails with exit code 2 (`DeclarationError`).
+- `levers` (optional): list of lever names to combine. May include a lever that the 25% default rule dropped, as long as the lever has at least one eligible setting.
+- `exclude` (optional): list of partial or full lever-to-value objects. Any tuple matching all key/value pairs of an entry is skipped lazily.
+- `order` (optional): list of tuples to try first, in order; remaining non-excluded tuples follow the default gain-sum order without duplicates.
+
+Hard limits remain in the controller:
+
+- Every combination tuple uses only shortlisted (measured, eligible, or baseline) values, and every included lever must have at least one eligible setting.
+- Unknown levers, levers with no eligible setting, and values not in a lever's shortlist are declined and recorded with reasons in `combination_plan`; valid parts still apply and invalid advice never stops the run.
+- `combination_cap`, `max_total_trials`, `cost_ceiling`, freeze before holdout, and single holdout validation remain enforced.
+- Combination-loop replans after misses may use any lever in the active plan's lever set (agent or default).
+- Excluded tuples are not evaluated; `combination_plan`, `loop_start`, and `loop_stop` record both `search_space_size` for the chosen levers and `excluded_tuples`.
+
 ### Unavailable mode
 
 Omit `--advice`, or pass an advice file with `"mode": "unavailable"`:
@@ -300,6 +341,8 @@ Event types:
 - `pause`: recorded when a loop reaches `miss_threshold` with budget and candidates remaining.
 - `replan`: new plan revision with adopted and declined advice and the updated untried queue.
 - `shortlist`: ranked eligible settings retained for a lever loop, along with each lever's influence.
+- `combination_checkpoint`: written when `--stop-at combination-plan` stops before combination search; holds per-lever shortlists, influences, shares, default inclusion, and the default plan.
+- `combination_plan`: written before combination search when an agent plan is supplied or after a checkpoint; holds `source` (`"agent"` or `"default"`), `reason`, chosen `levers`, applied `exclude` patterns and explicit `order`, any `declined` parts with reasons, `search_space_size`, `excluded_tuples`, and `default_plan` for comparison.
 - `loop_start`: combination loop setup with strategy (`gain_sum_then_rank_sum`), per-lever influence, share of `max_influence`, inclusion decisions, and search space size.
 - `loop_stop`: loop summary with `stop_reason`, `trials_used`, and combination coverage.
 - `freeze`: selected configuration, its digest, source trial ID, and tuning winner.
@@ -368,7 +411,7 @@ How to read this event: on a fresh holdout, the frozen candidate scored `117.0` 
 - **Gain, spread, and `min_gain`**: Pair primary scores by seed against the reference. Compute oriented delta as `candidate - reference` for `maximize`, or `reference - candidate` for `minimize`. `gain` is the mean of those deltas. `spread` is `max(deltas) - min(deltas)` (zero for one repeat). A comparison is meaningful only if every guardrail passes on every seed, `gain >= min_gain`, and `gain > spread`. Equality at `min_gain` passes. Equality at `spread` fails.
 - **Eligibility vs promotion**: In a lever loop, a setting is eligible for the shortlist if it meaningfully beats the original tuning baseline. It promotes and resets the miss streak only if it meaningfully beats the current loop incumbent. An eligible runner-up still increments the miss streak.
 - **Shortlist**: Keep up to `shortlist_k` (2 or 3) distinct eligible settings per lever, ranked by oriented mean primary score and then earliest trial on exact ties. If fewer than `shortlist_k` qualify, append the original baseline setting once. Never pad with failed or unmeasured settings.
-- **Lever influence and combination order**: After each lever loop, the lever's influence is the oriented paired-delta gain over the original baseline of its rank-1 eligible shortlist setting (0 if the shortlist holds only baseline). Let `max_influence` be the largest lever influence. Any lever with influence below `combination_min_influence_share * max_influence` (default `0.25`) is fixed at baseline and excluded from combination search; if `max_influence` is 0, the combination loop is skipped. Over the included levers, tuples are generated lazily by largest sum of chosen entry gains over baseline (a baseline entry contributes 0), breaking ties by increasing rank sum and then lexicographically by rank tuple (`gain_sum_then_rank_sum`). Duplicates and the full baseline configuration are skipped.
+- **Lever influence and combination order**: After each lever loop, the lever's influence is the oriented paired-delta gain over the original baseline of its rank-1 eligible shortlist setting (0 if the shortlist holds only baseline). Let `max_influence` be the largest lever influence. By default, any lever with influence below `combination_min_influence_share * max_influence` (default `0.25`) is fixed at baseline and excluded from combination search; if `max_influence` is 0, the combination loop is skipped. Over the included levers, tuples are generated lazily by largest sum of chosen entry gains over baseline (a baseline entry contributes 0), breaking ties by increasing rank sum and then lexicographically by rank tuple (`gain_sum_then_rank_sum`). Duplicates and the full baseline configuration are skipped. An agent-authored `combination_plan` may override the default lever set, exclude incompatible patterns, and place specific tuples first while keeping all controller hard limits intact.
 - **Caps**: Each lever loop has its own `loop_cap` (default 10). The combination loop has its own `combination_cap` (default 10). `max_total_trials` bounds total trials across all loops. Baseline, advice, freeze, and holdout evaluations do not consume trial slots.
 - **Misses**: Every non-promoting completed trial or harness error increments `miss_streak`. Reaching `miss_threshold` (default 3) pauses the loop if budget and candidates remain. Reaching the loop cap or exhausting candidates stops the loop before any pause.
 - **Replanning scope**: A lever-loop replan may only change untried values or their order for that lever. A combination-loop replan may only reorder or select untried shortlisted tuples over the included levers (excluded weak levers stay at baseline). Changing baseline, levers, metrics, guardrails, seeds, scorer, data, or caps is rejected.

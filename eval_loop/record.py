@@ -28,6 +28,8 @@ VALID_EVENT_TYPES = frozenset(
         "result",
         "error",
         "shortlist",
+        "combination_checkpoint",
+        "combination_plan",
         "loop_start",
         "loop_stop",
         "freeze",

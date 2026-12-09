@@ -33,6 +33,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to recorded offline advice JSON (optional; unavailable mode if omitted).",
     )
     p_run.add_argument("--run-dir", required=True, help="Directory for events.jsonl and reports.")
+    p_run.add_argument(
+        "--stop-at",
+        required=False,
+        default=None,
+        choices=["combination-plan"],
+        help="Stop after lever loops and write a combination_checkpoint event before combination search.",
+    )
 
     p_rep = sub.add_parser("report", help="Regenerate report.md and report.json from events.jsonl.")
     p_rep.add_argument("--run-dir", required=True, help="Run directory containing events.jsonl.")
@@ -56,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
             decl = load_declaration_file(args.experiment)
             advisor = Advisor.from_file(args.advice)
             controller = EvalLoopController(decl, advisor, args.run_dir)
-            controller.run()
+            controller.run(stop_at=args.stop_at)
         except (DeclarationError, PreflightError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2

@@ -68,6 +68,16 @@ class PauseAdvice:
     raw_extra_fields: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class CombinationPlanAdvice:
+    """Agent-supplied combination search plan."""
+
+    reason: str
+    levers: list[str] | None = None
+    exclude: list[dict[str, Any]] | None = None
+    order: list[dict[str, Any]] | None = None
+
+
 def _validate_advice_shape(data: Any, source: str) -> None:
     """Validate the full shape of an advice JSON object before the run starts."""
     if not isinstance(data, dict):
@@ -173,6 +183,43 @@ def _validate_advice_shape(data: Any, source: str) -> None:
                         raise DeclarationError(
                             f"Advice file {source} 'pauses[{loop_id!r}][{pause_key!r}]"
                             ".candidates' must be a list"
+                        )
+
+    if "combination_plan" in data:
+        cp = data["combination_plan"]
+        if not isinstance(cp, dict):
+            raise DeclarationError(
+                f"Advice file {source} 'combination_plan' must be a JSON object"
+            )
+        reason = cp.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise DeclarationError(
+                f"Advice file {source} 'combination_plan.reason' must be a non-empty string"
+            )
+        if "levers" in cp and cp["levers"] is not None:
+            levers = cp["levers"]
+            if not isinstance(levers, list) or not all(
+                isinstance(item, str) and bool(item.strip()) for item in levers
+            ):
+                raise DeclarationError(
+                    f"Advice file {source} 'combination_plan.levers' must be a list of non-empty strings"
+                )
+        for dict_list_key in ("exclude", "order"):
+            if dict_list_key in cp and cp[dict_list_key] is not None:
+                items = cp[dict_list_key]
+                if not isinstance(items, list):
+                    raise DeclarationError(
+                        f"Advice file {source} 'combination_plan.{dict_list_key}' must be a list of objects"
+                    )
+                for idx, item in enumerate(items):
+                    if (
+                        not isinstance(item, dict)
+                        or not item
+                        or not all(isinstance(k, str) and bool(k.strip()) for k in item.keys())
+                    ):
+                        raise DeclarationError(
+                            f"Advice file {source} 'combination_plan.{dict_list_key}[{idx}]' "
+                            "must be a non-empty object with non-empty string keys"
                         )
 
 
@@ -297,6 +344,18 @@ class Advisor:
             proposed_candidates=entry.get("candidates"),
             unavailable_reason=None,
             raw_extra_fields=extra or None,
+        )
+
+    def get_combination_plan(self) -> CombinationPlanAdvice | None:
+        """Return the optional agent-supplied combination_plan, or None if absent."""
+        cp = self.data.get("combination_plan")
+        if cp is None:
+            return None
+        return CombinationPlanAdvice(
+            reason=str(cp["reason"]),
+            levers=list(cp["levers"]) if cp.get("levers") is not None else None,
+            exclude=[dict(item) for item in cp["exclude"]] if cp.get("exclude") is not None else None,
+            order=[dict(item) for item in cp["order"]] if cp.get("order") is not None else None,
         )
 
 

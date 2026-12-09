@@ -16,6 +16,8 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
     plans: list[dict[str, Any]] = []
     pauses: list[dict[str, Any]] = []
     shortlists: dict[str, dict[str, Any]] = {}
+    combination_checkpoint: dict[str, Any] = {}
+    combination_plan: dict[str, Any] = {}
     loop_starts: dict[str, dict[str, Any]] = {}
     loop_stops: dict[str, dict[str, Any]] = {}
     trials: list[dict[str, Any]] = []
@@ -78,6 +80,10 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
             )
         elif etype == "shortlist":
             shortlists[str(ev["loop_id"])] = ev
+        elif etype == "combination_checkpoint":
+            combination_checkpoint = ev
+        elif etype == "combination_plan":
+            combination_plan = ev
         elif etype == "loop_start":
             loop_starts[str(ev["loop_id"])] = ev
         elif etype == "loop_stop":
@@ -142,11 +148,18 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
 
     decision = validation.get("decision") or report_ev.get("decision") or "incomplete"
     reason = validation.get("reason") or report_ev.get("reason") or "incomplete"
+    if combination_checkpoint and not combo_start and not validation and not report_ev:
+        status = "awaiting_combination_plan"
+    elif report_ev:
+        status = "completed"
+    else:
+        status = "incomplete"
 
     return {
         "schema_version": decl.get("schema_version", "1.0"),
         "run_id": decl.get("run_id"),
         "experiment_id": decl.get("experiment_id"),
+        "status": status,
         "revisions": {
             "controller_version": decl.get("controller_version"),
             "scorer_revision": decl.get("scorer_revision"),
@@ -203,6 +216,8 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
             for p in plans
         ],
         "shortlists": shortlists,
+        "combination_checkpoint": combination_checkpoint or None,
+        "combination_plan": combination_plan or None,
         "loop_stops": loop_stops,
         "combination_coverage": {
             "strategy": combo_stop.get("strategy") or combo_start.get("strategy"),
@@ -210,6 +225,7 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
             "lever_influences": combo_start.get("lever_influences"),
             "evaluated_tuples": evaluated_tuples,
             "search_space_size": search_space_size,
+            "excluded_tuples": combo_stop.get("excluded_tuples", combo_start.get("excluded_tuples")),
             "coverage_ratio": coverage_ratio,
             "coverage_text": coverage_text,
         },
@@ -250,6 +266,7 @@ def render_report_markdown(data: dict[str, Any]) -> str:
     exp_id = data.get("experiment_id") or "eval-loop-run"
     lines.append(f"# Evaluation Loop Report: {exp_id}")
     lines.append("")
+    lines.append(f"- **Status**: `{data.get('status')}`")
     lines.append(f"- **Decision**: `{data['decision']}`")
     lines.append(f"- **Reason**: {data['reason']}")
     revs = data["revisions"]
