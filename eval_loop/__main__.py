@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.subcommand == "run":
         try:
-            decl = load_declaration_file(args.experiment)
+            decl = load_declaration_file(args.experiment, run_dir=args.run_dir)
             advisor = Advisor.from_file(args.advice)
             controller = EvalLoopController(decl, advisor, args.run_dir)
             controller.run(stop_at=args.stop_at)

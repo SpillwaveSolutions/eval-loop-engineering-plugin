@@ -340,7 +340,7 @@ def select_influential_levers(
     for name in lever_names:
         infl = float(influences.get(name, 0.0))
         share = round(infl / max_influence, 4)
-        included = infl > 0.0 and infl >= threshold
+        included = infl > 0.0 and infl >= threshold - 1e-12
         decisions.append(
             LeverInfluenceDecision(
                 lever_name=name,
@@ -465,7 +465,7 @@ def iter_combination_tuples(
     start_sum = sum(start_ranks)
 
     heap: list[tuple[float, int, tuple[int, ...], tuple[int, ...], float]] = [
-        (-round(start_gain_sum, 12), start_sum, start_ranks, start_idx, start_gain_sum)
+        (-start_gain_sum, start_sum, start_ranks, start_idx, start_gain_sum)
     ]
     visited: set[tuple[int, ...]] = {start_idx}
 
@@ -505,7 +505,7 @@ def iter_combination_tuples(
                     heapq.heappush(
                         heap,
                         (
-                            -round(nxt_gain_sum, 12),
+                            -nxt_gain_sum,
                             nxt_sum,
                             nxt_ranks,
                             nxt_idx,

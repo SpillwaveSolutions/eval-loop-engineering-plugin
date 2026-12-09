@@ -148,9 +148,28 @@ def _resolve_path(raw: str, base_dir: Path | None) -> str:
     return str((base_dir / p).resolve())
 
 
+def _validate_holdout_history_path(
+    history_path: str | Path,
+    tuning_path: str | Path,
+    holdout_path: str | Path,
+    run_dir: str | Path | None = None,
+) -> None:
+    """Reject a holdout history path that collides with datasets or run_dir."""
+    resolved_hist = Path(history_path).resolve()
+    if resolved_hist == Path(tuning_path).resolve():
+        raise DeclarationError("holdout_history_path cannot resolve to tuning_dataset")
+    if resolved_hist == Path(holdout_path).resolve():
+        raise DeclarationError("holdout_history_path cannot resolve to holdout_dataset")
+    if run_dir is not None:
+        resolved_rd = Path(run_dir).resolve()
+        if resolved_hist == resolved_rd or resolved_rd in resolved_hist.parents:
+            raise DeclarationError("holdout_history_path cannot resolve inside run_dir")
+
+
 def load_declaration(
     data: dict[str, Any],
     base_dir: Path | None = None,
+    run_dir: str | Path | None = None,
 ) -> ExperimentDeclaration:
     """Validate and parse an experiment declaration dict."""
     if not isinstance(data, dict):
@@ -301,11 +320,29 @@ def load_declaration(
         ts = harness_spec["timeout_seconds"]
         if not is_finite_number(ts) or float(ts) <= 0:
             raise DeclarationError("harness.timeout_seconds must be a positive finite number")
+    if cost_ceiling is not None and (
+        harness_spec.get("cost_bound_per_eval") is None
+        and harness_spec.get("cost_bound_per_repeat") is None
+    ):
+        raise DeclarationError(
+            "cost_ceiling requires harness 'cost_bound_per_repeat' or 'cost_bound_per_eval'"
+        )
 
     tuning_path = _resolve_path(data["tuning_dataset"], base_dir)
     holdout_path = _resolve_path(data["holdout_dataset"], base_dir)
     history_raw = data.get("holdout_history_path")
-    history_path = _resolve_path(history_raw, base_dir) if history_raw else None
+    if history_raw is not None:
+        if not isinstance(history_raw, str) or not history_raw.strip():
+            raise DeclarationError("holdout_history_path must be a non-empty string")
+        history_path: str | None = _resolve_path(history_raw, base_dir)
+        _validate_holdout_history_path(
+            history_path,
+            tuning_path,
+            holdout_path,
+            run_dir=run_dir,
+        )
+    else:
+        history_path = None
 
     return ExperimentDeclaration(
         experiment_id=str(data.get("experiment_id", "eval-loop-experiment")),
@@ -334,7 +371,10 @@ def load_declaration(
     )
 
 
-def load_declaration_file(path: str | Path) -> ExperimentDeclaration:
+def load_declaration_file(
+    path: str | Path,
+    run_dir: str | Path | None = None,
+) -> ExperimentDeclaration:
     """Read and validate an experiment declaration JSON file."""
     p = Path(path)
     if not p.exists():
@@ -344,7 +384,7 @@ def load_declaration_file(path: str | Path) -> ExperimentDeclaration:
             raw = json.load(f)
     except json.JSONDecodeError as exc:
         raise DeclarationError(f"Invalid JSON in experiment file {p}: {exc}") from exc
-    return load_declaration(raw, base_dir=p.parent)
+    return load_declaration(raw, base_dir=p.parent, run_dir=run_dir)
 
 
 def _load_dataset_manifest(path: str) -> tuple[list[tuple[str, str]], str]:
@@ -479,6 +519,15 @@ class EvalLoopController:
         self.decl = decl
         self.advisor = advisor
         self.run_dir = Path(run_dir)
+        self._recorded_history_path: str | None = None
+
+        _validate_holdout_history_path(
+            self._history_path(),
+            decl.tuning_dataset_path,
+            decl.holdout_dataset_path,
+            run_dir=self.run_dir,
+        )
+
         self.store = EventStore(self.run_dir)
 
         try:
@@ -487,11 +536,11 @@ class EvalLoopController:
                 declared_guardrails=list(decl.guardrails.keys()),
                 declared_secondary=list(decl.secondary_metrics),
             )
+            self.eval_cost_bound = self.harness.eval_cost_bound(len(decl.seeds))
+            self.repeat_cost_bound = self.harness.repeat_cost_bound(len(decl.seeds))
         except (ValueError, TypeError, ImportError, AttributeError) as exc:
             raise DeclarationError(f"Invalid harness specification: {exc}") from exc
 
-        self.eval_cost_bound = self.harness.eval_cost_bound(len(decl.seeds))
-        self.repeat_cost_bound = self.harness.repeat_cost_bound(len(decl.seeds))
         if decl.cost_ceiling is not None and self.eval_cost_bound is None:
             raise DeclarationError(
                 "cost_ceiling requires harness 'cost_bound_per_repeat' or 'cost_bound_per_eval'"
@@ -512,6 +561,8 @@ class EvalLoopController:
     def _history_path(self) -> Path:
         if self.decl.holdout_history_path:
             return Path(self.decl.holdout_history_path)
+        if self._recorded_history_path is not None:
+            return Path(self._recorded_history_path)
         return self.run_dir.resolve().parent / "holdout-history.jsonl"
 
     def _resolved_history_path(self) -> str:
@@ -540,39 +591,6 @@ class EvalLoopController:
             else:
                 seen_by_other = True
         return seen_by_other, seen_by_self
-
-    def _check_holdout_history(self, holdout_digest: str) -> tuple[bool, Path]:
-        hpath = self._history_path()
-        if not hpath.exists():
-            return False, hpath
-        with hpath.open("r", encoding="utf-8") as f:
-            seen_by_other, _ = self._scan_holdout_history_file(f, holdout_digest)
-        return seen_by_other, hpath
-
-    def _record_holdout_history(
-        self,
-        holdout_digest: str,
-        frozen_config_digest: str,
-    ) -> Path:
-        hpath = self._history_path()
-        hpath.parent.mkdir(parents=True, exist_ok=True)
-        entry = {
-            "holdout_digest": holdout_digest,
-            "run_id": self.store.run_id,
-            "time": utc_now_iso(),
-            "frozen_config_digest": frozen_config_digest,
-        }
-        with hpath.open("a", encoding="utf-8") as f:
-            if fcntl is not None:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            try:
-                f.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-            finally:
-                if fcntl is not None:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-        return hpath
 
     def _check_and_record_holdout_history(
         self,
@@ -721,15 +739,23 @@ class EvalLoopController:
             source_id="adhoc",
         )
 
-    def _current_declaration_fields(self) -> dict[str, Any]:
+    def _current_declaration_fields(
+        self,
+        *,
+        tuning_digest: str | None = None,
+        holdout_digest: str | None = None,
+    ) -> dict[str, Any]:
         """Compute canonical declaration fields (including dataset digests) for resume checks."""
-        try:
-            _, tuning_digest = _load_dataset_manifest(self.decl.tuning_dataset_path)
-            _, holdout_digest = _load_dataset_manifest(self.decl.holdout_dataset_path)
-        except PreflightError as exc:
-            raise DeclarationError(
-                f"Cannot verify resume declaration datasets: {exc}"
-            ) from exc
+        if tuning_digest is None or holdout_digest is None:
+            try:
+                if tuning_digest is None:
+                    _, tuning_digest = _load_dataset_manifest(self.decl.tuning_dataset_path)
+                if holdout_digest is None:
+                    _, holdout_digest = _load_dataset_manifest(self.decl.holdout_dataset_path)
+            except PreflightError as exc:
+                raise DeclarationError(
+                    f"Cannot verify resume declaration datasets: {exc}"
+                ) from exc
 
         return {
             "experiment_id": self.decl.experiment_id,
@@ -800,6 +826,8 @@ class EvalLoopController:
         for ev in events:
             et = ev["type"]
             if et == "declaration":
+                if self.decl.holdout_history_path is None and ev.get("holdout_history_path"):
+                    self._recorded_history_path = str(ev["holdout_history_path"])
                 current_fields = self._current_declaration_fields()
                 recorded_fields = {k: ev.get(k) for k in _DECLARATION_DIGEST_KEYS}
                 if "holdout_history_path" not in ev:
@@ -1029,49 +1057,19 @@ class EvalLoopController:
             self._tuning_digest = preflight["tuning_digest"]
             self._holdout_digest = preflight["holdout_digest"]
             self._holdout_case_count = preflight["holdout_case_count"]
-            decl_payload: dict[str, Any] = {
-                "experiment_id": self.decl.experiment_id,
-                "controller_version": CONTROLLER_VERSION,
-                "scorer_revision": self.decl.scorer_revision,
-                "harness_revision": self.decl.harness_revision,
-                "primary_metric": {
-                    "name": self.decl.primary_metric_name,
-                    "direction": self.decl.direction,
-                },
-                "min_gain": self.decl.min_gain,
-                "guardrails": self.decl.guardrails,
-                "secondary_metrics": self.decl.secondary_metrics,
-                "seeds": self.decl.seeds,
-                "repeat_count": len(self.decl.seeds),
-                "deterministic": self.decl.deterministic,
-                "baseline_config": self.decl.baseline_config,
-                "levers": [
-                    {
-                        "name": lev.name,
-                        "baseline": lev.baseline,
-                        "candidates": lev.candidates,
-                        "hypothesis": lev.hypothesis,
-                    }
-                    for lev in self.decl.levers
-                ],
-                "shortlist_k": self.decl.shortlist_k,
-                "loop_cap": self.decl.loop_cap,
-                "combination_cap": self.decl.combination_cap,
-                "combination_min_influence_share": self.decl.combination_min_influence_share,
-                "miss_threshold": self.decl.miss_threshold,
-                "max_total_trials": self.decl.max_total_trials,
-                "cost_ceiling": self.decl.cost_ceiling,
-                "eval_cost_bound": self.eval_cost_bound,
-                "tuning_dataset": self.decl.tuning_dataset_path,
-                "tuning_digest": self._tuning_digest,
-                "tuning_case_count": preflight["tuning_case_count"],
-                "holdout_dataset": self.decl.holdout_dataset_path,
-                "holdout_digest": self._holdout_digest,
-                "holdout_case_count": self._holdout_case_count,
-                "harness": self.decl.harness_spec,
-            }
-            if self.decl.holdout_history_path is not None:
-                decl_payload["holdout_history_path"] = self._resolved_history_path()
+            decl_payload = self._current_declaration_fields(
+                tuning_digest=self._tuning_digest,
+                holdout_digest=self._holdout_digest,
+            )
+            decl_payload.update(
+                {
+                    "controller_version": CONTROLLER_VERSION,
+                    "tuning_dataset": self.decl.tuning_dataset_path,
+                    "tuning_case_count": preflight["tuning_case_count"],
+                    "holdout_dataset": self.decl.holdout_dataset_path,
+                    "holdout_case_count": self._holdout_case_count,
+                }
+            )
             self.store.append("declaration", decl_payload)
 
         # 2. Baseline measurement
@@ -2193,47 +2191,52 @@ class EvalLoopController:
             self.store.append("loop_stop", stop_payload)
             return baseline
 
-        remaining_cap = max(0, self.decl.combination_cap - trials_used)
-        queue_cands: list[CombinationCandidate] = []
-        if ls["queue_override"] is not None:
-            for item in ls["queue_override"]:
-                if not isinstance(item, dict):
-                    continue
-                cand = build_combination_candidate(
-                    item, shortlists, lever_names, self.decl.baseline_config
-                )
-                if cand is None:
-                    continue
-                if applied_excludes and is_excluded_config(cand.config, applied_excludes):
-                    continue
-                cfg_key = canonical_json(cand.config)
-                if cfg_key not in tried_config_keys and cfg_key != baseline_key:
-                    queue_cands.append(cand)
-        elif remaining_cap > 0:
-            for cand in iter_planned_combination_tuples(
-                shortlists,
-                lever_names,
-                self.decl.baseline_config,
-                explicit_order=explicit_order_cands,
-                exclude_patterns=applied_excludes,
-            ):
-                cfg_key = canonical_json(cand.config)
-                if cfg_key in tried_config_keys:
-                    continue
-                queue_cands.append(cand)
-                if len(queue_cands) >= remaining_cap:
-                    break
-
         stop_reason = "exhausted"
+        already_stopped = False
         if trials_used >= self.decl.combination_cap:
             stop_reason = "loop_cap"
-            queue_cands = []
-        elif trials_used == 0 and self._total_trials_used >= self.decl.max_total_trials:
-            stop_reason = "skipped_max_total_trials"
-            queue_cands = []
-        elif trials_used == 0 and not self._can_fund_tuning_trial():
-            stop_reason = "skipped_cost_ceiling"
-            queue_cands = []
+            already_stopped = True
+        elif self._total_trials_used >= self.decl.max_total_trials:
+            stop_reason = "skipped_max_total_trials" if trials_used == 0 else "max_total_trials"
+            already_stopped = True
+        elif not self._can_fund_tuning_trial():
+            stop_reason = "skipped_cost_ceiling" if trials_used == 0 else "cost_ceiling"
+            already_stopped = True
+
+        remaining_cap = max(0, self.decl.combination_cap - trials_used)
+        remaining_total = max(0, self.decl.max_total_trials - self._total_trials_used)
+        buffer_limit = min(remaining_cap, remaining_total)
+
+        queue_cands: list[CombinationCandidate] = []
+        if not already_stopped and buffer_limit > 0:
+            if ls["queue_override"] is not None:
+                for item in ls["queue_override"]:
+                    if not isinstance(item, dict):
+                        continue
+                    cand = build_combination_candidate(
+                        item, shortlists, lever_names, self.decl.baseline_config
+                    )
+                    if cand is None:
+                        continue
+                    if applied_excludes and is_excluded_config(cand.config, applied_excludes):
+                        continue
+                    cfg_key = canonical_json(cand.config)
+                    if cfg_key not in tried_config_keys and cfg_key != baseline_key:
+                        queue_cands.append(cand)
+            else:
+                for cand in iter_planned_combination_tuples(
+                    shortlists,
+                    lever_names,
+                    self.decl.baseline_config,
+                    explicit_order=explicit_order_cands,
+                    exclude_patterns=applied_excludes,
+                ):
+                    cfg_key = canonical_json(cand.config)
+                    if cfg_key in tried_config_keys:
+                        continue
+                    queue_cands.append(cand)
+                    if len(queue_cands) >= buffer_limit:
+                        break
 
         pending_pause = ls.get("pending_pause")
         if pending_pause is not None:

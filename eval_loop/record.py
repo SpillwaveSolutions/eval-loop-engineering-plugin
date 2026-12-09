@@ -100,19 +100,46 @@ class EventStore:
 
 
 def read_events(path: str | Path) -> list[dict[str, Any]]:
-    """Read all JSONL events from a file."""
+    """Read all JSONL events from a file, truncating an incomplete trailing line without newline."""
     events_path = Path(path)
     events: list[dict[str, Any]] = []
-    with events_path.open("r", encoding="utf-8") as f:
-        for line_no, raw in enumerate(f, start=1):
-            stripped = raw.strip()
+    truncate_offset: int | None = None
+    with events_path.open("rb") as f:
+        line_no = 0
+        while True:
+            offset = f.tell()
+            raw_bytes = f.readline()
+            if not raw_bytes:
+                break
+            line_no += 1
+            has_newline = raw_bytes.endswith(b"\n")
+            try:
+                text = raw_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                if not has_newline:
+                    truncate_offset = offset
+                    break
+                raise ValueError(
+                    f"Invalid UTF-8 on line {line_no} of {events_path}: {exc}"
+                ) from exc
+            stripped = text.strip()
             if not stripped:
                 continue
             try:
                 obj = json.loads(stripped)
             except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid JSON on line {line_no} of {events_path}: {exc}") from exc
+                if not has_newline:
+                    truncate_offset = offset
+                    break
+                raise ValueError(
+                    f"Invalid JSON on line {line_no} of {events_path}: {exc}"
+                ) from exc
             events.append(obj)
+    if truncate_offset is not None:
+        with events_path.open("r+b") as wf:
+            wf.truncate(truncate_offset)
+            wf.flush()
+            os.fsync(wf.fileno())
     return events
 
 
@@ -176,10 +203,18 @@ def _normalize_value(
 ) -> Any:
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
+        is_declaration = top_level and obj.get("type") == "declaration"
         for k, v in obj.items():
             if top_level and k in _VOLATILE_KEYS:
                 continue
-            out[k] = _normalize_value(v, run_dir, key=k, top_level=False)
+            norm_v = _normalize_value(v, run_dir, key=k, top_level=False)
+            if (
+                is_declaration
+                and k == "holdout_history_path"
+                and norm_v == "<HISTORY_DIR>/holdout-history.jsonl"
+            ):
+                continue
+            out[k] = norm_v
         return out
     if isinstance(obj, list):
         if key == "command":

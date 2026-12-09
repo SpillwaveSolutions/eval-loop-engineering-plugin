@@ -42,7 +42,12 @@ def validate_repeat_output(
     if not isinstance(raw, dict):
         raise HarnessError(f"Harness returned non-dict result: {type(raw).__name__}")
 
-    cost_raw = raw.get("cost", 0.0)
+    if "cost" not in raw:
+        raise HarnessError(
+            "Harness result missing required 'cost' field",
+            charged_cost=None,
+        )
+    cost_raw = raw["cost"]
     if not is_finite_number(cost_raw) or float(cost_raw) < 0:
         raise HarnessError(f"Harness 'cost' must be a non-negative finite number: {cost_raw!r}")
     cost_val = float(cost_raw)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -136,7 +137,7 @@ def _validate_advice_shape(data: Any, source: str) -> None:
                     f"Advice file {source} 'pauses[{loop_id!r}]' must be a JSON object"
                 )
             for pause_key, entry in loop_pauses.items():
-                if not isinstance(pause_key, str) or not pause_key.isdigit() or int(pause_key) < 1:
+                if not isinstance(pause_key, str) or re.fullmatch(r"[1-9][0-9]*", pause_key) is None:
                     raise DeclarationError(
                         f"Advice file {source} 'pauses[{loop_id!r}]' pause index {pause_key!r} "
                         "must be a positive integer string"
