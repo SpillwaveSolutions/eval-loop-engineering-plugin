@@ -10,6 +10,10 @@ from typing import Any
 from .rules import canonical_json
 
 
+class DeclarationError(Exception):
+    """Raised when an experiment or advice declaration is invalid (CLI exit code 2)."""
+
+
 class ReplanScopeError(Exception):
     """Raised when a replan attempts an out-of-scope change (SPEC §3)."""
 
@@ -88,9 +92,14 @@ class Advisor:
             return cls(mode="unavailable", unavailable_reason="No advice file supplied")
         p = Path(path)
         if not p.exists():
-            return cls(mode="unavailable", unavailable_reason=f"Advice file not found: {p.name}")
-        with p.open("r", encoding="utf-8") as f:
-            data = json.load(f)
+            raise DeclarationError(f"Advice file not found: {p}")
+        try:
+            with p.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DeclarationError(f"Invalid JSON in advice file {p}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DeclarationError(f"Advice file {p} must contain a JSON object")
         mode = data.get("mode", "recorded")
         if mode == "unavailable":
             return cls(
@@ -98,6 +107,8 @@ class Advisor:
                 advice_data=data,
                 unavailable_reason=data.get("unavailable_reason", "Council unavailable"),
             )
+        if mode not in ("recorded", "live"):
+            raise DeclarationError(f"Unsupported advisor mode in {p}: {mode!r}")
         return cls(mode=mode, advice_data=data)
 
     def get_initial_advice(self) -> InitialAdvice:

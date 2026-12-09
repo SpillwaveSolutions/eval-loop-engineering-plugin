@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import __version__ as CONTROLLER_VERSION
 from .advisor import (
     Advisor,
+    DeclarationError,
+    ReplanScopeError,
     validate_combination_replan,
     validate_lever_replan,
 )
@@ -33,9 +34,32 @@ from .rules import (
     rank_shortlist,
 )
 
+CONTROLLER_VERSION = "1.0.0"
 
-class DeclarationError(Exception):
-    """Raised when an experiment declaration is invalid (CLI exit code 2)."""
+_DECLARATION_DIGEST_KEYS = (
+    "experiment_id",
+    "scorer_revision",
+    "harness_revision",
+    "primary_metric",
+    "min_gain",
+    "guardrails",
+    "secondary_metrics",
+    "seeds",
+    "repeat_count",
+    "deterministic",
+    "baseline_config",
+    "levers",
+    "shortlist_k",
+    "loop_cap",
+    "combination_cap",
+    "miss_threshold",
+    "max_total_trials",
+    "cost_ceiling",
+    "eval_cost_bound",
+    "tuning_digest",
+    "holdout_digest",
+    "harness",
+)
 
 
 class PreflightError(Exception):
@@ -243,6 +267,10 @@ def load_declaration(
     harness_spec = data.get("harness")
     if not isinstance(harness_spec, dict):
         raise DeclarationError("harness must be an object")
+    if "timeout_seconds" in harness_spec and harness_spec["timeout_seconds"] is not None:
+        ts = harness_spec["timeout_seconds"]
+        if not is_finite_number(ts) or float(ts) <= 0:
+            raise DeclarationError("harness.timeout_seconds must be a positive finite number")
 
     tuning_path = _resolve_path(data["tuning_dataset"], base_dir)
     holdout_path = _resolve_path(data["holdout_dataset"], base_dir)
@@ -321,13 +349,27 @@ def _load_dataset_manifest(path: str) -> tuple[list[tuple[str, str]], str]:
             raise PreflightError(f"Manifest {p} contains duplicate internal case ID {cid!r}")
         seen_ids.add(cid)
 
-        if "sha256" in case and case["sha256"] is not None:
+        has_content = "content" in case
+        has_sha = "sha256" in case and case["sha256"] is not None
+        if has_content:
+            content = case["content"]
+            computed_hash = (
+                sha256_text(content) if isinstance(content, str) else sha256_canonical(content)
+            )
+            if has_sha:
+                supplied_hash = str(case["sha256"]).strip().lower()
+                if not supplied_hash:
+                    raise DeclarationError(f"Manifest {p} case {cid!r} has empty sha256")
+                if supplied_hash != computed_hash:
+                    raise DeclarationError(
+                        f"Manifest {p} case {cid!r} sha256 mismatch: "
+                        f"supplied={supplied_hash}, computed={computed_hash}"
+                    )
+            chash = computed_hash
+        elif has_sha:
             chash = str(case["sha256"]).strip().lower()
             if not chash:
                 raise PreflightError(f"Manifest {p} case {cid!r} has empty sha256")
-        elif "content" in case:
-            content = case["content"]
-            chash = sha256_text(content) if isinstance(content, str) else sha256_canonical(content)
         else:
             raise PreflightError(
                 f"Manifest {p} case {cid!r} must provide either 'content' or 'sha256'"
@@ -418,6 +460,7 @@ class EvalLoopController:
             raise DeclarationError(f"Invalid harness specification: {exc}") from exc
 
         self.eval_cost_bound = self.harness.eval_cost_bound(len(decl.seeds))
+        self.repeat_cost_bound = self.harness.repeat_cost_bound(len(decl.seeds))
         if decl.cost_ceiling is not None and self.eval_cost_bound is None:
             raise DeclarationError(
                 "cost_ceiling requires harness 'cost_bound_per_repeat' or 'cost_bound_per_eval'"
@@ -509,14 +552,29 @@ class EvalLoopController:
             )
 
         repeats: list[RepeatResult] = []
+        accumulated_cost = 0.0
         for seed in self.decl.seeds:
-            res = self.harness.invoke_repeat(
-                config=config,
-                dataset_path=dataset_path,
-                dataset_digest=dataset_digest,
-                seed=seed,
-                stage=stage,
-            )
+            try:
+                res = self.harness.invoke_repeat(
+                    config=config,
+                    dataset_path=dataset_path,
+                    dataset_digest=dataset_digest,
+                    seed=seed,
+                    stage=stage,
+                    max_cost_per_repeat=self.repeat_cost_bound,
+                )
+            except HarnessError as exc:
+                if exc.charged_cost is not None:
+                    failed_cost = exc.charged_cost
+                elif self.repeat_cost_bound is not None:
+                    failed_cost = self.repeat_cost_bound
+                else:
+                    failed_cost = 0.0
+                raise HarnessError(
+                    str(exc),
+                    charged_cost=accumulated_cost + failed_cost,
+                ) from exc
+            accumulated_cost += res.cost
             repeats.append(res)
 
         scores_by_seed = {r.seed: r.primary for r in repeats}
@@ -558,15 +616,64 @@ class EvalLoopController:
             source_id="adhoc",
         )
 
+    def _current_declaration_fields(self) -> dict[str, Any]:
+        """Compute canonical declaration fields (including dataset digests) for resume checks."""
+        try:
+            _, tuning_digest = _load_dataset_manifest(self.decl.tuning_dataset_path)
+            _, holdout_digest = _load_dataset_manifest(self.decl.holdout_dataset_path)
+        except PreflightError as exc:
+            raise DeclarationError(
+                f"Cannot verify resume declaration datasets: {exc}"
+            ) from exc
+
+        return {
+            "experiment_id": self.decl.experiment_id,
+            "scorer_revision": self.decl.scorer_revision,
+            "harness_revision": self.decl.harness_revision,
+            "primary_metric": {
+                "name": self.decl.primary_metric_name,
+                "direction": self.decl.direction,
+            },
+            "min_gain": self.decl.min_gain,
+            "guardrails": self.decl.guardrails,
+            "secondary_metrics": self.decl.secondary_metrics,
+            "seeds": self.decl.seeds,
+            "repeat_count": len(self.decl.seeds),
+            "deterministic": self.decl.deterministic,
+            "baseline_config": self.decl.baseline_config,
+            "levers": [
+                {
+                    "name": lev.name,
+                    "baseline": lev.baseline,
+                    "candidates": lev.candidates,
+                    "hypothesis": lev.hypothesis,
+                }
+                for lev in self.decl.levers
+            ],
+            "shortlist_k": self.decl.shortlist_k,
+            "loop_cap": self.decl.loop_cap,
+            "combination_cap": self.decl.combination_cap,
+            "miss_threshold": self.decl.miss_threshold,
+            "max_total_trials": self.decl.max_total_trials,
+            "cost_ceiling": self.decl.cost_ceiling,
+            "eval_cost_bound": self.eval_cost_bound,
+            "tuning_digest": tuning_digest,
+            "holdout_digest": holdout_digest,
+            "harness": self.decl.harness_spec,
+        }
+
     def _reconstruct_state(self) -> dict[str, Any]:
         """Reconstruct persisted state from existing events.jsonl for resume."""
         events = self.store.events
         state: dict[str, Any] = {
             "has_declaration": False,
             "baseline": None,
+            "baseline_error": None,
             "has_initial_plan": False,
             "shortlists": {},  # lever_name -> list[ShortlistEntry]
             "completed_loops": set(),
+            "loop_stop_incumbent_ids": {},  # loop_id -> incumbent_id
+            "results_by_source_id": {},  # source_id -> Measurement
             "loop_states": {},  # loop_id -> dict
             "freeze": None,
             "holdout_open": None,
@@ -581,13 +688,29 @@ class EvalLoopController:
         for ev in events:
             et = ev["type"]
             if et == "declaration":
+                current_fields = self._current_declaration_fields()
+                recorded_fields = {k: ev.get(k) for k in _DECLARATION_DIGEST_KEYS}
+                if sha256_canonical(current_fields) != sha256_canonical(recorded_fields):
+                    differing = [
+                        k
+                        for k in _DECLARATION_DIGEST_KEYS
+                        if canonical_json(current_fields.get(k))
+                        != canonical_json(recorded_fields.get(k))
+                    ]
+                    raise DeclarationError(
+                        "Resume declaration mismatch with recorded declaration event "
+                        f"(differing fields: {', '.join(differing)})"
+                    )
                 state["has_declaration"] = True
                 self._tuning_digest = ev["tuning_digest"]
                 self._holdout_digest = ev["holdout_digest"]
                 self._holdout_case_count = int(ev.get("holdout_case_count", 0))
             elif et == "baseline":
-                state["baseline"] = _measurement_from_event(ev, self.decl.direction)
                 self._total_cost_spent += float(ev.get("cost", 0.0))
+                if "scores_by_seed" in ev:
+                    state["baseline"] = _measurement_from_event(ev, self.decl.direction)
+                else:
+                    state["baseline_error"] = ev
             elif et == "plan":
                 state["has_initial_plan"] = True
                 self._plan_revision = max(self._plan_revision, int(ev["revision"]))
@@ -618,6 +741,8 @@ class EvalLoopController:
                 lid = ev["loop_id"]
                 ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
                 meas = _measurement_from_event(ev, self.decl.direction)
+                if "source_id" in ev:
+                    state["results_by_source_id"][str(ev["source_id"])] = meas
                 ls["miss_streak"] = int(ev["miss_streak"])
                 ls["measured_count"] += 1
                 if ev.get("eligible"):
@@ -627,6 +752,7 @@ class EvalLoopController:
             elif et == "error":
                 g_ord = int(ev["global_ordinal"])
                 finished_globals.add(g_ord)
+                self._total_cost_spent += float(ev.get("cost", 0.0))
                 lid = ev["loop_id"]
                 ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
                 ls["miss_streak"] = int(ev["miss_streak"])
@@ -652,6 +778,7 @@ class EvalLoopController:
                 state["shortlists"][lname] = entries
             elif et == "loop_stop":
                 state["completed_loops"].add(ev["loop_id"])
+                state["loop_stop_incumbent_ids"][ev["loop_id"]] = ev.get("incumbent_id")
             elif et == "freeze":
                 state["freeze"] = ev
             elif et == "holdout_open":
@@ -698,6 +825,11 @@ class EvalLoopController:
                 - int(res["trial_ordinal"]),
             )
             rem_total = max(0, self.decl.max_total_trials - int(res["global_ordinal"]))
+            interrupted_cost = res.get("cost_bound")
+            if interrupted_cost is None:
+                interrupted_cost = self.eval_cost_bound if self.eval_cost_bound is not None else 0.0
+            interrupted_cost_f = float(interrupted_cost)
+            self._total_cost_spent += interrupted_cost_f
             self.store.append(
                 "error",
                 {
@@ -713,7 +845,7 @@ class EvalLoopController:
                     "miss_streak": ls["miss_streak"],
                     "remaining_loop_budget": rem_loop,
                     "remaining_total_budget": rem_total,
-                    "cost": 0.0,
+                    "cost": interrupted_cost_f,
                 },
             )
 
@@ -768,6 +900,17 @@ class EvalLoopController:
             )
 
         # 2. Baseline measurement
+        if state["baseline_error"] is not None:
+            if state["report"] is None:
+                self.store.append(
+                    "report",
+                    {
+                        "decision": "stopped_baseline_failure",
+                        "reason": "baseline harness error",
+                    },
+                )
+            return generate_report_files(self.run_dir)
+
         baseline: Measurement | None = state["baseline"]
         if baseline is None:
             if self.decl.cost_ceiling is not None:
@@ -791,6 +934,8 @@ class EvalLoopController:
                     source_id="baseline",
                 )
             except HarnessError as exc:
+                err_cost = exc.charged_cost if exc.charged_cost is not None else 0.0
+                self._total_cost_spent += err_cost
                 self.store.append(
                     "baseline",
                     {
@@ -798,7 +943,7 @@ class EvalLoopController:
                         "config": self.decl.baseline_config,
                         "guardrails_passed": False,
                         "error": str(exc),
-                        "cost": 0.0,
+                        "cost": err_cost,
                     },
                 )
                 self.store.append(
@@ -878,31 +1023,20 @@ class EvalLoopController:
         for lev in self.decl.levers:
             loop_id = f"lever:{lev.name}"
             if loop_id in state["completed_loops"]:
-                # Track best lever winner from shortlist if available
-                if lev.name in shortlists and shortlists[lev.name]:
-                    top = shortlists[lev.name][0]
-                    if not top.is_baseline:
-                        cfg = dict(self.decl.baseline_config)
-                        cfg[lev.name] = top.value
-                        cand_m = Measurement(
-                            source_id=top.source_id,
-                            config=cfg,
-                            scores_by_seed=top.scores_by_seed,
-                            secondary_by_seed={},
-                            guardrails_by_seed=top.guardrails_by_seed,
-                            guardrails_passed=True,
-                            guardrail_failures={},
-                            mean_primary=top.mean_primary,
-                            oriented_mean_primary=top.oriented_mean_primary,
-                            cost=0.0,
-                            trial_ordinal=top.trial_ordinal,
-                        )
-                        if (
-                            best_lever_winner is None
-                            or cand_m.oriented_mean_primary
-                            > best_lever_winner.oriented_mean_primary
-                        ):
-                            best_lever_winner = cand_m
+                # Take best_lever_winner from the promoted incumbent recorded at loop_stop,
+                # matching the fresh path.
+                ls = state["loop_states"].get(loop_id, self._empty_loop_state())
+                inc_id = state["loop_stop_incumbent_ids"].get(loop_id)
+                if inc_id is None and ls["incumbent"] is not None:
+                    inc_id = ls["incumbent"].source_id
+                if inc_id and inc_id != "baseline":
+                    lever_inc = state["results_by_source_id"].get(inc_id) or ls["incumbent"]
+                    if lever_inc is not None and (
+                        best_lever_winner is None
+                        or lever_inc.oriented_mean_primary
+                        > best_lever_winner.oriented_mean_primary
+                    ):
+                        best_lever_winner = lever_inc
                 continue
 
             ls = state["loop_states"].get(loop_id, self._empty_loop_state())
@@ -970,43 +1104,75 @@ class EvalLoopController:
         tuning_winner = freeze_ev.get("tuning_winner")
 
         holdout_open_ev = state["holdout_open"]
-        if holdout_open_ev is None:
-            # Verify holdout manifest digest matches pinned preflight digest before opening.
-            _, actual_holdout_digest = _load_dataset_manifest(self.decl.holdout_dataset_path)
-            if actual_holdout_digest != self._holdout_digest:
-                raise HoldoutIntegrityError(
-                    f"Holdout digest mismatch on open: pinned={self._holdout_digest}, "
-                    f"actual={actual_holdout_digest}"
-                )
-
-            previously_seen, hpath = self._check_holdout_history(self._holdout_digest)
-            prior_use_status = "previously_seen" if previously_seen else "fresh"
-
-            self._holdout_opened = True
-            holdout_open_ev = self.store.append(
-                "holdout_open",
-                {
-                    "dataset_path": self.decl.holdout_dataset_path,
-                    "dataset_digest": self._holdout_digest,
-                    "case_count": self._holdout_case_count,
-                    "prior_use_status": prior_use_status,
-                    "history_path": str(hpath),
-                    "history_scope": f"shared history file ({hpath.name})",
-                    "scorer_revision": self.decl.scorer_revision,
-                    "harness_revision": self.decl.harness_revision,
-                    "seeds": self.decl.seeds,
-                },
-            )
-            self._record_holdout_history(self._holdout_digest, frozen_digest)
-
         validation_ev = state["validation"]
-        if validation_ev is None:
-            previously_seen = holdout_open_ev["prior_use_status"] == "previously_seen"
-            identical_configs = canonical_json(frozen_cfg) == canonical_json(
-                self.decl.baseline_config
-            )
+        identical_configs = canonical_json(frozen_cfg) == canonical_json(
+            self.decl.baseline_config
+        )
 
-            if not self._can_fund_validation(identical_configs):
+        if validation_ev is None:
+            if holdout_open_ev is None:
+                if not self._can_fund_validation(identical_configs):
+                    validation_ev = self.store.append(
+                        "validation",
+                        {
+                            "status": "incomplete",
+                            "dataset_digest": self._holdout_digest,
+                            "scorer_revision": self.decl.scorer_revision,
+                            "harness_revision": self.decl.harness_revision,
+                            "seeds": self.decl.seeds,
+                            "prior_use_status": None,
+                            "exploratory": False,
+                            "decision": "retain_baseline",
+                            "reason": "incomplete",
+                            "tuning_winner": tuning_winner,
+                            "cost": 0.0,
+                        },
+                    )
+                else:
+                    # Verify holdout manifest digest matches pinned preflight digest before opening.
+                    _, actual_holdout_digest = _load_dataset_manifest(
+                        self.decl.holdout_dataset_path
+                    )
+                    if actual_holdout_digest != self._holdout_digest:
+                        raise HoldoutIntegrityError(
+                            f"Holdout digest mismatch on open: pinned={self._holdout_digest}, "
+                            f"actual={actual_holdout_digest}"
+                        )
+
+                    previously_seen, hpath = self._check_holdout_history(self._holdout_digest)
+                    prior_use_status = "previously_seen" if previously_seen else "fresh"
+
+                    # Record holdout history before appending holdout_open.
+                    self._record_holdout_history(self._holdout_digest, frozen_digest)
+
+                    self._holdout_opened = True
+                    holdout_open_ev = self.store.append(
+                        "holdout_open",
+                        {
+                            "dataset_path": self.decl.holdout_dataset_path,
+                            "dataset_digest": self._holdout_digest,
+                            "case_count": self._holdout_case_count,
+                            "prior_use_status": prior_use_status,
+                            "history_path": str(hpath),
+                            "history_scope": f"shared history file ({hpath.name})",
+                            "scorer_revision": self.decl.scorer_revision,
+                            "harness_revision": self.decl.harness_revision,
+                            "seeds": self.decl.seeds,
+                        },
+                    )
+                    validation_ev = self._run_holdout_validation(
+                        frozen_cfg=frozen_cfg,
+                        identical_configs=identical_configs,
+                        previously_seen=previously_seen,
+                        prior_use_status=prior_use_status,
+                        tuning_winner=tuning_winner,
+                    )
+            else:
+                # Resume after holdout_open without validation: never re-score holdout.
+                already_recorded, _ = self._check_holdout_history(self._holdout_digest)
+                if not already_recorded:
+                    self._record_holdout_history(self._holdout_digest, frozen_digest)
+                previously_seen = holdout_open_ev["prior_use_status"] == "previously_seen"
                 validation_ev = self.store.append(
                     "validation",
                     {
@@ -1018,22 +1184,17 @@ class EvalLoopController:
                         "prior_use_status": holdout_open_ev["prior_use_status"],
                         "exploratory": previously_seen,
                         "decision": "retain_baseline",
-                        "reason": "incomplete",
+                        "reason": "interrupted validation",
                         "tuning_winner": tuning_winner,
                         "cost": 0.0,
                     },
                 )
-            else:
-                validation_ev = self._run_holdout_validation(
-                    frozen_cfg=frozen_cfg,
-                    identical_configs=identical_configs,
-                    previously_seen=previously_seen,
-                    prior_use_status=holdout_open_ev["prior_use_status"],
-                    tuning_winner=tuning_winner,
-                )
 
         # 8. Report
         if state["report"] is None:
+            prior_status = (
+                holdout_open_ev["prior_use_status"] if holdout_open_ev is not None else None
+            )
             self.store.append(
                 "report",
                 {
@@ -1041,7 +1202,7 @@ class EvalLoopController:
                     "reason": validation_ev["reason"],
                     "frozen_config_digest": frozen_digest,
                     "holdout_digest": self._holdout_digest,
-                    "prior_use_status": holdout_open_ev["prior_use_status"],
+                    "prior_use_status": prior_status,
                 },
             )
 
@@ -1151,6 +1312,8 @@ class EvalLoopController:
                 )
             except HarnessError as exc:
                 miss_streak += 1
+                err_cost = exc.charged_cost if exc.charged_cost is not None else 0.0
+                self._total_cost_spent += err_cost
                 self.store.append(
                     "error",
                     {
@@ -1168,7 +1331,7 @@ class EvalLoopController:
                         "miss_streak": miss_streak,
                         "remaining_loop_budget": rem_loop,
                         "remaining_total_budget": rem_total,
-                        "cost": 0.0,
+                        "cost": err_cost,
                     },
                 )
             else:
@@ -1358,12 +1521,29 @@ class EvalLoopController:
             },
         )
         adv = self.advisor.get_pause_advice(loop_id, pause_index)
-        new_queue = validate_lever_replan(
-            proposed_candidates=adv.proposed_candidates,
-            current_queue=queue,
-            tried_values=tried_keys,
-            extra_fields=adv.raw_extra_fields,
-        )
+        adopted = list(adv.adopted)
+        declined = list(adv.declined)
+        try:
+            new_queue = validate_lever_replan(
+                proposed_candidates=adv.proposed_candidates,
+                current_queue=queue,
+                tried_values=tried_keys,
+                extra_fields=adv.raw_extra_fields,
+            )
+        except ReplanScopeError as exc:
+            new_queue = list(queue)
+            adopted = []
+            rejected_suggestion: dict[str, Any] = {}
+            if adv.proposed_candidates is not None:
+                rejected_suggestion["candidates"] = adv.proposed_candidates
+            if adv.raw_extra_fields:
+                rejected_suggestion.update(adv.raw_extra_fields)
+            declined.append(
+                {
+                    "suggestion": rejected_suggestion,
+                    "reason": str(exc),
+                }
+            )
         parent_rev = self._plan_revision
         self._plan_revision += 1
         self.store.append(
@@ -1377,8 +1557,8 @@ class EvalLoopController:
                 "council_mode": adv.council_mode,
                 "critiques": adv.critiques,
                 "consolidation": adv.consolidation,
-                "adopted": adv.adopted,
-                "declined": adv.declined,
+                "adopted": adopted,
+                "declined": declined,
                 "unavailable_reason": adv.unavailable_reason,
             },
         )
@@ -1517,6 +1697,8 @@ class EvalLoopController:
                 )
             except HarnessError as exc:
                 miss_streak += 1
+                err_cost = exc.charged_cost if exc.charged_cost is not None else 0.0
+                self._total_cost_spent += err_cost
                 self.store.append(
                     "error",
                     {
@@ -1533,7 +1715,7 @@ class EvalLoopController:
                         "miss_streak": miss_streak,
                         "remaining_loop_budget": rem_loop,
                         "remaining_total_budget": rem_total,
-                        "cost": 0.0,
+                        "cost": err_cost,
                     },
                 )
             else:
@@ -1679,14 +1861,31 @@ class EvalLoopController:
             },
         )
         adv = self.advisor.get_pause_advice(loop_id, pause_index)
-        new_keys = validate_combination_replan(
-            proposed_candidates=adv.proposed_candidates,
-            current_queue_keys=queue_keys,
-            allowed_shortlisted_keys=allowed_keys,
-            tried_config_keys=tried_config_keys,
-            baseline_key=baseline_key,
-            extra_fields=adv.raw_extra_fields,
-        )
+        adopted = list(adv.adopted)
+        declined = list(adv.declined)
+        try:
+            new_keys = validate_combination_replan(
+                proposed_candidates=adv.proposed_candidates,
+                current_queue_keys=queue_keys,
+                allowed_shortlisted_keys=allowed_keys,
+                tried_config_keys=tried_config_keys,
+                baseline_key=baseline_key,
+                extra_fields=adv.raw_extra_fields,
+            )
+        except ReplanScopeError as exc:
+            new_keys = list(queue_keys)
+            adopted = []
+            rejected_suggestion: dict[str, Any] = {}
+            if adv.proposed_candidates is not None:
+                rejected_suggestion["candidates"] = adv.proposed_candidates
+            if adv.raw_extra_fields:
+                rejected_suggestion.update(adv.raw_extra_fields)
+            declined.append(
+                {
+                    "suggestion": rejected_suggestion,
+                    "reason": str(exc),
+                }
+            )
         parent_rev = self._plan_revision
         self._plan_revision += 1
         self.store.append(
@@ -1700,8 +1899,8 @@ class EvalLoopController:
                 "council_mode": adv.council_mode,
                 "critiques": adv.critiques,
                 "consolidation": adv.consolidation,
-                "adopted": adv.adopted,
-                "declined": adv.declined,
+                "adopted": adopted,
+                "declined": declined,
                 "unavailable_reason": adv.unavailable_reason,
             },
         )
@@ -1716,6 +1915,7 @@ class EvalLoopController:
         prior_use_status: str,
         tuning_winner: dict[str, Any] | None,
     ) -> dict[str, Any]:
+        spent_so_far = 0.0
         try:
             base_ho = self._measure_config(
                 self.decl.baseline_config,
@@ -1724,6 +1924,7 @@ class EvalLoopController:
                 dataset_digest=self._holdout_digest,
                 source_id="holdout_baseline",
             )
+            spent_so_far += base_ho.cost
             if identical_configs:
                 cand_ho = base_ho
                 total_cost = base_ho.cost
@@ -1737,6 +1938,10 @@ class EvalLoopController:
                 )
                 total_cost = base_ho.cost + cand_ho.cost
         except HarnessError as exc:
+            err_cost = spent_so_far + (
+                exc.charged_cost if exc.charged_cost is not None else 0.0
+            )
+            self._total_cost_spent += err_cost
             return self.store.append(
                 "validation",
                 {
@@ -1751,7 +1956,7 @@ class EvalLoopController:
                     "reason": "incomplete",
                     "error": str(exc),
                     "tuning_winner": tuning_winner,
-                    "cost": 0.0,
+                    "cost": err_cost,
                 },
             )
 

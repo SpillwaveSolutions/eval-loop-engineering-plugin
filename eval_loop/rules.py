@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import itertools
+import heapq
 import json
 import math
 from dataclasses import dataclass
@@ -284,43 +284,70 @@ def generate_combination_tuples(
     shortlists: dict[str, list[ShortlistEntry]],
     lever_names: list[str],
     baseline_config: dict[str, Any],
+    limit: int | None = None,
 ) -> list[CombinationCandidate]:
     """Generate ordered distinct non-baseline combination tuples from lever shortlists.
 
     Order by increasing sum of 1-based shortlist ranks, then lexicographically by rank tuple.
-    Skip duplicates and the full baseline configuration.
+    Skip duplicates and the full baseline configuration. Uses a min-heap over index tuples so
+    the full Cartesian product is never materialized up front.
     """
     if not lever_names:
         return []
+    if limit is not None and limit <= 0:
+        return []
 
-    lists_in_order = [shortlists[name] for name in lever_names]
+    sorted_lists = [sorted(shortlists[name], key=lambda e: e.rank) for name in lever_names]
+    if any(not lst for lst in sorted_lists):
+        return []
+
+    num_levers = len(lever_names)
     baseline_key = canonical_json(baseline_config)
-
-    raw_candidates: list[CombinationCandidate] = []
-    for combo in itertools.product(*lists_in_order):
-        cfg = dict(baseline_config)
-        rank_tuple = tuple(entry.rank for entry in combo)
-        source_ids: dict[str, str] = {}
-        for name, entry in zip(lever_names, combo):
-            cfg[name] = entry.value
-            source_ids[name] = entry.source_id
-        raw_candidates.append(
-            CombinationCandidate(
-                rank_tuple=rank_tuple,
-                rank_sum=sum(rank_tuple),
-                config=cfg,
-                source_ids=source_ids,
-            )
-        )
-
-    raw_candidates.sort(key=lambda c: (c.rank_sum, c.rank_tuple))
-
     seen_keys: set[str] = {baseline_key}
     ordered: list[CombinationCandidate] = []
-    for cand in raw_candidates:
-        cfg_key = canonical_json(cand.config)
-        if cfg_key in seen_keys:
-            continue
-        seen_keys.add(cfg_key)
-        ordered.append(cand)
+
+    start_idx = (0,) * num_levers
+    start_ranks = tuple(sorted_lists[i][0].rank for i in range(num_levers))
+    start_sum = sum(start_ranks)
+
+    heap: list[tuple[int, tuple[int, ...], tuple[int, ...]]] = [
+        (start_sum, start_ranks, start_idx)
+    ]
+    visited: set[tuple[int, ...]] = {start_idx}
+
+    while heap:
+        r_sum, r_tuple, idx_tuple = heapq.heappop(heap)
+
+        cfg = dict(baseline_config)
+        source_ids: dict[str, str] = {}
+        for i, name in enumerate(lever_names):
+            entry = sorted_lists[i][idx_tuple[i]]
+            cfg[name] = entry.value
+            source_ids[name] = entry.source_id
+
+        cfg_key = canonical_json(cfg)
+        if cfg_key not in seen_keys:
+            seen_keys.add(cfg_key)
+            ordered.append(
+                CombinationCandidate(
+                    rank_tuple=r_tuple,
+                    rank_sum=r_sum,
+                    config=cfg,
+                    source_ids=source_ids,
+                )
+            )
+            if limit is not None and len(ordered) >= limit:
+                break
+
+        for j in range(num_levers):
+            next_pos = idx_tuple[j] + 1
+            if next_pos < len(sorted_lists[j]):
+                nxt_idx = idx_tuple[:j] + (next_pos,) + idx_tuple[j + 1 :]
+                if nxt_idx not in visited:
+                    visited.add(nxt_idx)
+                    new_rank = sorted_lists[j][next_pos].rank
+                    nxt_ranks = r_tuple[:j] + (new_rank,) + r_tuple[j + 1 :]
+                    nxt_sum = r_sum - r_tuple[j] + new_rank
+                    heapq.heappush(heap, (nxt_sum, nxt_ranks, nxt_idx))
+
     return ordered

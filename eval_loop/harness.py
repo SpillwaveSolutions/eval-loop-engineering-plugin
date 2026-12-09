@@ -15,6 +15,10 @@ from .rules import is_finite_number
 class HarnessError(Exception):
     """Raised when a harness invocation fails or returns an invalid result."""
 
+    def __init__(self, message: str, *, charged_cost: float | None = None) -> None:
+        super().__init__(message)
+        self.charged_cost = charged_cost
+
 
 @dataclass(frozen=True)
 class RepeatResult:
@@ -32,6 +36,7 @@ def validate_repeat_output(
     seed: int,
     declared_guardrails: list[str],
     declared_secondary: list[str],
+    max_cost_per_repeat: float | None = None,
 ) -> RepeatResult:
     """Validate harness response dict for finite numbers and required keys."""
     if not isinstance(raw, dict):
@@ -84,13 +89,19 @@ def validate_repeat_output(
     cost_raw = raw.get("cost", 0.0)
     if not is_finite_number(cost_raw) or float(cost_raw) < 0:
         raise HarnessError(f"Harness 'cost' must be a non-negative finite number: {cost_raw!r}")
+    cost_val = float(cost_raw)
+    if max_cost_per_repeat is not None and cost_val > max_cost_per_repeat + 1e-12:
+        raise HarnessError(
+            f"Harness 'cost' ({cost_val}) exceeds declared per-repeat bound ({max_cost_per_repeat})",
+            charged_cost=cost_val,
+        )
 
     return RepeatResult(
         seed=seed,
         primary=float(primary),
         secondary=secondary,
         guardrails=guardrails,
-        cost=float(cost_raw),
+        cost=cost_val,
     )
 
 
@@ -130,6 +141,14 @@ class HarnessAdapter:
         self._command: list[str] | None = None
         self._callable: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
+        timeout_raw = harness_spec.get("timeout_seconds")
+        if timeout_raw is not None:
+            if not is_finite_number(timeout_raw) or float(timeout_raw) <= 0:
+                raise ValueError("harness 'timeout_seconds' must be a positive finite number")
+            self.timeout_seconds: float | None = float(timeout_raw)
+        else:
+            self.timeout_seconds = None
+
         if has_cmd:
             cmd = harness_spec["command"]
             if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
@@ -156,6 +175,20 @@ class HarnessAdapter:
             return float(val) * num_seeds
         return None
 
+    def repeat_cost_bound(self, num_seeds: int) -> float | None:
+        """Return conservative per-repeat cost bound, if declared."""
+        if "cost_bound_per_eval" in self.spec:
+            val = self.spec["cost_bound_per_eval"]
+            if not is_finite_number(val) or float(val) < 0:
+                raise ValueError("cost_bound_per_eval must be a non-negative finite number")
+            return float(val) / num_seeds
+        if "cost_bound_per_repeat" in self.spec:
+            val = self.spec["cost_bound_per_repeat"]
+            if not is_finite_number(val) or float(val) < 0:
+                raise ValueError("cost_bound_per_repeat must be a non-negative finite number")
+            return float(val)
+        return None
+
     def invoke_repeat(
         self,
         *,
@@ -164,6 +197,7 @@ class HarnessAdapter:
         dataset_digest: str,
         seed: int,
         stage: str,
+        max_cost_per_repeat: float | None = None,
     ) -> RepeatResult:
         """Run one repeat evaluation and return a validated RepeatResult."""
         request = {
@@ -189,6 +223,7 @@ class HarnessAdapter:
             seed=seed,
             declared_guardrails=self.declared_guardrails,
             declared_secondary=self.declared_secondary,
+            max_cost_per_repeat=max_cost_per_repeat,
         )
 
     def _run_command(self, request: dict[str, Any]) -> Any:
@@ -201,7 +236,12 @@ class HarnessAdapter:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=self.timeout_seconds,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise HarnessError(
+                f"Command harness timed out after {self.timeout_seconds}s"
+            ) from exc
         except Exception as exc:
             raise HarnessError(f"Command harness execution failed: {exc}") from exc
 

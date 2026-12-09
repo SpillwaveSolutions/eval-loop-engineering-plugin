@@ -166,7 +166,7 @@ Field reference and defaults:
 | `tuning_dataset` | Yes | None | Path to the tuning dataset manifest JSON. |
 | `holdout_dataset` | Yes | None | Path to the holdout dataset manifest JSON. Must be disjoint from tuning by case ID and content hash. |
 | `holdout_history_path` | No | `<run-dir-parent>/holdout-history.jsonl` | Path to the shared holdout digest history file. |
-| `harness` | Yes | None | Either `{"command": [...]}` or `{"python": "module:function"}`, plus optional `cost_bound_per_repeat` or `cost_bound_per_eval`. |
+| `harness` | Yes | None | Either `{"command": [...]}` or `{"python": "module:function"}`, plus optional `cost_bound_per_repeat`, `cost_bound_per_eval`, and `timeout_seconds` (positive number, command harnesses only). |
 | `scorer_revision` | Yes | None | Revision identifier for the scorer. |
 | `harness_revision` | Yes | None | Revision identifier for the harness. |
 
@@ -230,7 +230,7 @@ Sample `stdout` JSON returned by the adapter:
 
 ## Write the advice file
 
-Pass `--advice path/to/advice.json` for recorded Tech Council input, or omit `--advice` to run in unavailable mode. Advice never has veto power over the controller.
+Pass `--advice path/to/advice.json` for recorded Tech Council input, or omit `--advice` to run in unavailable mode. Passing a missing or invalid JSON `--advice` file fails with exit code 2. Advice never has veto power over the controller.
 
 ### Offline recorded mode
 

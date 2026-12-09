@@ -163,13 +163,19 @@ _PATH_KEYS = frozenset(
 _VOLATILE_KEYS = frozenset({"run_id", "time", "host", "hostname", "host_info"})
 
 
-def _normalize_value(obj: Any, run_dir: Path | None, key: str | None = None) -> Any:
+def _normalize_value(
+    obj: Any,
+    run_dir: Path | None,
+    key: str | None = None,
+    *,
+    top_level: bool = False,
+) -> Any:
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
-            if k in _VOLATILE_KEYS:
+            if top_level and k in _VOLATILE_KEYS:
                 continue
-            out[k] = _normalize_value(v, run_dir, key=k)
+            out[k] = _normalize_value(v, run_dir, key=k, top_level=False)
         return out
     if isinstance(obj, list):
         if key == "command":
@@ -182,9 +188,9 @@ def _normalize_value(obj: Any, run_dir: Path | None, key: str | None = None) -> 
                     else:
                         norm_cmd.append(_normalize_path_string(item, run_dir))
                 else:
-                    norm_cmd.append(_normalize_value(item, run_dir))
+                    norm_cmd.append(_normalize_value(item, run_dir, top_level=False))
             return norm_cmd
-        return [_normalize_value(item, run_dir) for item in obj]
+        return [_normalize_value(item, run_dir, top_level=False) for item in obj]
     if isinstance(obj, str):
         if key in _PATH_KEYS or (obj.startswith("/") and "/" in obj[1:]):
             return _normalize_path_string(obj, run_dir)
@@ -197,7 +203,7 @@ def normalize_events(
 ) -> list[dict[str, Any]]:
     """Return a deep-copied normalized event list suitable for cross-host diffs."""
     rd = Path(run_dir) if run_dir is not None else None
-    return [_normalize_value(copy.deepcopy(ev), rd) for ev in events]
+    return [_normalize_value(copy.deepcopy(ev), rd, top_level=True) for ev in events]
 
 
 def format_normalized_jsonl(
