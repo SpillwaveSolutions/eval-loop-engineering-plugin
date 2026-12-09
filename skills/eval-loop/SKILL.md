@@ -31,8 +31,10 @@ What you may not do:
 
 Use Python 3.10+ with no `PYTHONPATH` setup required:
 
-- Claude Code and Grok Build: `"${CLAUDE_PLUGIN_ROOT}/scripts/eval_loop.py"`
-- Codex: `scripts/eval_loop.py` in the plugin directory (the parent of this skill's `skills/` directory)
+- Claude Code: `"${CLAUDE_PLUGIN_ROOT}/scripts/eval_loop.py"`
+- Codex and Grok Build: `scripts/eval_loop.py` in the installed plugin directory (the parent of this skill's `skills/` directory)
+
+On any host, if `CLAUDE_PLUGIN_ROOT` is unset, resolve the plugin directory from this `SKILL.md` file location (two directories up) instead of guessing.
 
 Below, `<launcher>` refers to that path.
 

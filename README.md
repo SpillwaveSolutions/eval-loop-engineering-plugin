@@ -23,11 +23,26 @@ codex plugin add eval-loop-engineering@eval-loop-engineering-marketplace
 ### Grok Build
 
 ```bash
-# TO-BE-VERIFIED: exact Grok invocation and any trust prompt will be verified in the acceptance run
 grok plugin install SpillwaveSolutions/eval-loop-engineering-plugin
 ```
 
+Grok asks you to confirm trust during install. Add `--trust` only for non-interactive installs after you have reviewed the plugin. For a local clone, you can optionally validate the manifest first:
+
+```bash
+grok plugin validate <path>
+```
+
 Grok Build loads `.claude-plugin/` with no extra setup. `.grok-plugin/marketplace.json` provides a native marketplace descriptor.
+
+## Tested hosts
+
+Acceptance runs on 2026-12-09 on macOS verified all three hosts against `fixtures/demo/expected-normalized.jsonl`:
+
+| Host | Version | Install source | Result |
+| --- | --- | --- | --- |
+| Claude Code | 2.1.340 | Marketplace (`eval-loop-engineering@eval-loop-engineering-marketplace`) | `DEMO MATCH`, normalized record identical |
+| Codex | 0.174.0 | Marketplace (`eval-loop-engineering@eval-loop-engineering-marketplace`) | `DEMO MATCH`, normalized record identical |
+| Grok Build | 2.0.15 | Direct install (git URL, `owner/repo`, or local path) | `DEMO MATCH`, normalized record identical |
 
 ## Run the demo
 
@@ -41,17 +56,25 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/eval_loop.py" demo --run-dir runs/demo-cl
 
 ### Codex
 
-Replace `<codex-plugin-dir>` with the installed plugin directory (the parent of `skills/eval-loop/`):
+Run the launcher from the installed plugin directory (by default under `~/.codex/plugins/cache/`):
 
 ```bash
-python3 <codex-plugin-dir>/scripts/eval_loop.py demo --run-dir runs/demo-codex/run
+python3 ~/.codex/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/0.1.0/scripts/eval_loop.py demo --run-dir runs/demo-codex/run
 ```
 
 ### Grok Build
 
+`CLAUDE_PLUGIN_ROOT` is not set in Grok shells. Find the installed plugin directory under `~/.grok/installed-plugins/<id>/` with `grok plugin list` and `grok plugin details <id>`:
+
 ```bash
-# TO-BE-VERIFIED: launcher path verified in the acceptance run
-python3 "${CLAUDE_PLUGIN_ROOT}/scripts/eval_loop.py" demo --run-dir runs/demo-grok/run
+grok plugin list
+grok plugin details <id>
+```
+
+Then run the launcher from that directory:
+
+```bash
+python3 <grok-plugin-dir>/scripts/eval_loop.py demo --run-dir runs/demo-grok/run
 ```
 
 ### Local clone
