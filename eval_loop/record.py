@@ -1,0 +1,205 @@
+"""Append-only versioned JSON Lines run record, hashing, and normalization (SPEC §5)."""
+
+from __future__ import annotations
+
+import copy
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import uuid
+from pathlib import Path
+from typing import Any
+
+from .rules import canonical_json
+
+SCHEMA_VERSION = "1.0"
+
+VALID_EVENT_TYPES = frozenset(
+    {
+        "declaration",
+        "baseline",
+        "plan",
+        "pause",
+        "replan",
+        "reservation",
+        "result",
+        "error",
+        "shortlist",
+        "loop_stop",
+        "freeze",
+        "holdout_open",
+        "validation",
+        "report",
+    }
+)
+
+
+def sha256_text(text: str) -> str:
+    """Return lowercase hex SHA-256 digest of UTF-8 text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_canonical(obj: Any) -> str:
+    """Return lowercase hex SHA-256 digest of canonical JSON."""
+    return sha256_text(canonical_json(obj))
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class EventStore:
+    """Append-only JSON Lines event log at <run-dir>/events.jsonl."""
+
+    def __init__(self, run_dir: str | Path, run_id: str | None = None) -> None:
+        self.run_dir = Path(run_dir)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.events_path = self.run_dir / "events.jsonl"
+        self.events: list[dict[str, Any]] = []
+
+        if self.events_path.exists():
+            self.events = read_events(self.events_path)
+            if self.events:
+                self.run_id = str(self.events[0]["run_id"])
+                self._next_seq = int(self.events[-1]["seq"]) + 1
+            else:
+                self.run_id = run_id or str(uuid.uuid4())
+                self._next_seq = 1
+        else:
+            self.run_id = run_id or str(uuid.uuid4())
+            self._next_seq = 1
+
+    def append(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Append a single versioned event and flush to disk."""
+        if event_type not in VALID_EVENT_TYPES:
+            raise ValueError(f"Unknown event type: {event_type!r}")
+        event: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": self.run_id,
+            "seq": self._next_seq,
+            "type": event_type,
+            "time": utc_now_iso(),
+        }
+        event.update(payload)
+        self._next_seq += 1
+
+        line = json.dumps(event, sort_keys=True, ensure_ascii=False)
+        with self.events_path.open("a", encoding="utf-8") as f:
+            f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        self.events.append(event)
+        return event
+
+
+def read_events(path: str | Path) -> list[dict[str, Any]]:
+    """Read all JSONL events from a file."""
+    events_path = Path(path)
+    events: list[dict[str, Any]] = []
+    with events_path.open("r", encoding="utf-8") as f:
+        for line_no, raw in enumerate(f, start=1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON on line {line_no} of {events_path}: {exc}") from exc
+            events.append(obj)
+    return events
+
+
+def _normalize_path_string(value: str, run_dir: Path | None) -> str:
+    """Strip machine-local path prefixes for cross-host diffs."""
+    norm = value.replace("\\", "/")
+    if run_dir is not None:
+        rd = str(run_dir.resolve()).replace("\\", "/")
+        rd_parent = str(run_dir.resolve().parent).replace("\\", "/")
+        if norm == rd:
+            return "<RUN_DIR>"
+        if norm.startswith(rd + "/"):
+            return "<RUN_DIR>/" + norm[len(rd) + 1 :]
+        if norm.startswith(rd_parent + "/"):
+            rel = norm[len(rd_parent) + 1 :]
+            if rel == "holdout-history.jsonl" or rel.endswith("/holdout-history.jsonl"):
+                return "<HISTORY_DIR>/holdout-history.jsonl"
+            return "<RUN_PARENT>/" + rel
+
+    # Strip absolute prefixes down to repo-relative anchors if present.
+    for anchor in ("/fixtures/", "/eval_loop/", "/tests/", "/plugin/"):
+        idx = norm.find(anchor)
+        if idx != -1:
+            return "<ROOT>" + norm[idx:]
+
+    # Generic absolute path fallback: keep only basename for local paths.
+    if re.match(r"^(/|[A-Za-z]:/)", norm):
+        base = norm.rstrip("/").rsplit("/", 1)[-1]
+        if base:
+            return f"<PATH>/{base}"
+    return norm
+
+
+_PATH_KEYS = frozenset(
+    {
+        "path",
+        "tuning_dataset",
+        "holdout_dataset",
+        "history_path",
+        "holdout_history_path",
+        "run_dir",
+        "experiment_path",
+        "advice_path",
+    }
+)
+
+_VOLATILE_KEYS = frozenset({"run_id", "time", "host", "hostname", "host_info"})
+
+
+def _normalize_value(obj: Any, run_dir: Path | None, key: str | None = None) -> Any:
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _VOLATILE_KEYS:
+                continue
+            out[k] = _normalize_value(v, run_dir, key=k)
+        return out
+    if isinstance(obj, list):
+        if key == "command":
+            # Normalize executable path and file paths in command argv.
+            norm_cmd: list[Any] = []
+            for idx, item in enumerate(obj):
+                if isinstance(item, str):
+                    if idx == 0 and ("python" in os.path.basename(item).lower()):
+                        norm_cmd.append("<PYTHON>")
+                    else:
+                        norm_cmd.append(_normalize_path_string(item, run_dir))
+                else:
+                    norm_cmd.append(_normalize_value(item, run_dir))
+            return norm_cmd
+        return [_normalize_value(item, run_dir) for item in obj]
+    if isinstance(obj, str):
+        if key in _PATH_KEYS or (obj.startswith("/") and "/" in obj[1:]):
+            return _normalize_path_string(obj, run_dir)
+    return obj
+
+
+def normalize_events(
+    events: list[dict[str, Any]],
+    run_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return a deep-copied normalized event list suitable for cross-host diffs."""
+    rd = Path(run_dir) if run_dir is not None else None
+    return [_normalize_value(copy.deepcopy(ev), rd) for ev in events]
+
+
+def format_normalized_jsonl(
+    events: list[dict[str, Any]],
+    run_dir: str | Path | None = None,
+) -> str:
+    """Return canonical normalized JSONL string for cross-host comparison."""
+    normalized = normalize_events(events, run_dir=run_dir)
+    lines = [json.dumps(ev, sort_keys=True, ensure_ascii=False) for ev in normalized]
+    return "\n".join(lines) + ("\n" if lines else "")

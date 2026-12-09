@@ -1,0 +1,54 @@
+{
+  "mode": "recorded",
+  "initial_plan": {
+    "critiques": [
+      {
+        "reviewer": "council-architect",
+        "comment": "Verify independent lever baselines and preserve cap boundaries."
+      },
+      {
+        "reviewer": "council-statistician",
+        "comment": "Keep paired seed repeats consistent across all trials and holdout."
+      }
+    ],
+    "consolidation": "Proceed with ordered independent lever loops followed by ranked combination search.",
+    "dispositions": [
+      {
+        "suggestion": "Keep paired seeds identical across baseline, tuning, and holdout",
+        "status": "adopted",
+        "reason": "Ensures valid paired delta and spread computation."
+      },
+      {
+        "suggestion": "Expand loop_cap to 20",
+        "status": "declined",
+        "reason": "Exceeds declared experiment budget; caps are frozen before tuning."
+      }
+    ]
+  },
+  "pauses": {
+    "lever:A": {
+      "1": {
+        "critiques": [
+          {
+            "reviewer": "council-architect",
+            "comment": "Three consecutive misses suggest trying A9_revised before A10."
+          }
+        ],
+        "consolidation": "Replace A9 with A9_revised and keep A10; decline raising cap.",
+        "adopted": [
+          {
+            "suggestion": "Replace untried candidate A9 with A9_revised",
+            "reason": "Targets higher headroom while staying within untried lever-A values."
+          }
+        ],
+        "declined": [
+          {
+            "suggestion": "Increase loop_cap from 10 to 12",
+            "reason": "Out of replan scope; caps remain unchanged."
+          }
+        ],
+        "candidates": ["A9_revised", "A10"]
+      }
+    }
+  }
+}

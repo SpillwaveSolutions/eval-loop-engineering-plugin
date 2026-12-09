@@ -1,0 +1,6 @@
+{
+  "cases": [
+    {"id": "hold-renamed-001", "content": "tuning case alpha"},
+    {"id": "hold-002", "content": "holdout case epsilon"}
+  ]
+}

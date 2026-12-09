@@ -1,0 +1,17 @@
+{
+  "description": "SPEC §6 row 3: ranking ties, distinct settings, guardrail failure exclusion, and all-flat baseline retention.",
+  "default": {
+    "primary": 100.0,
+    "secondary": {"latency_ms": 45.0},
+    "guardrails": {"error_rate": 0.01},
+    "cost": 1.0
+  },
+  "table": {
+    "{\"A\":\"A0\"}": {"primary": 100.0},
+    "{\"A\":\"A_tie1\"}": {"primary": 108.0},
+    "{\"A\":\"A_tie2\"}": {"primary": 108.0},
+    "{\"A\":\"A_mid\"}": {"primary": 105.0},
+    "{\"A\":\"A_gr_fail\"}": {"primary": 130.0, "guardrails": {"error_rate": 0.25}},
+    "{\"A\":\"A_flat\"}": {"primary": 100.5}
+  }
+}

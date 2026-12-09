@@ -1,0 +1,24 @@
+{
+  "description": "SPEC §6 row 4: misses at trials 6-8 of a 10-slot loop, advice changes remaining proposal, resume trials 9-10.",
+  "default": {
+    "primary": 100.0,
+    "secondary": {"latency_ms": 50.0},
+    "guardrails": {"error_rate": 0.01},
+    "cost": 1.0
+  },
+  "table": {
+    "{\"A\":\"A0\"}": {"primary": 100.0},
+    "{\"A\":\"A1\"}": {"primary": 103.0},
+    "{\"A\":\"A2\"}": {"primary": 106.0},
+    "{\"A\":\"A3\"}": {"primary": 109.0},
+    "{\"A\":\"A4\"}": {"primary": 112.0},
+    "{\"A\":\"A5\"}": {"primary": 115.0},
+    "{\"A\":\"A6\"}": {"primary": 114.0},
+    "{\"A\":\"A7\"}": {"primary": 113.0},
+    "{\"A\":\"A8\"}": {"primary": 112.0},
+    "{\"A\":\"A9\"}": {"primary": 111.0},
+    "{\"A\":\"A9_revised\"}": {"primary": 120.0},
+    "{\"A\":\"A10\"}": {"primary": 116.0},
+    "{\"A\":\"A11\"}": {"primary": 125.0}
+  }
+}

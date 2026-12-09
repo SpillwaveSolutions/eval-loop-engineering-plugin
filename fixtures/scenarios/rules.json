@@ -1,0 +1,31 @@
+{
+  "description": "SPEC §6 row 1: baseline 100, incumbent 105, min_gain 2; 102 eligible but miss; 107 promotes; noisy [0,2,4] fails; guardrail fail ineligible.",
+  "default": {
+    "primary": 100.0,
+    "secondary": {"latency_ms": 50.0},
+    "guardrails": {"error_rate": 0.01},
+    "cost": 1.0
+  },
+  "table": {
+    "{\"A\":\"A0\"}": {"primary": 100.0, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A_inc\"}": {"primary": 105.0, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A_102\"}": {"primary": 102.0, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A_noisy\"}": {
+      "primary": 102.0,
+      "guardrails": {"error_rate": 0.01},
+      "per_seed": {
+        "1": {"primary": 100.0},
+        "2": {"primary": 102.0},
+        "3": {"primary": 104.0}
+      }
+    },
+    "{\"A\":\"A_bad_gr\"}": {
+      "primary": 120.0,
+      "guardrails": {"error_rate": 0.01},
+      "per_seed": {
+        "2": {"guardrails": {"error_rate": 0.10}}
+      }
+    },
+    "{\"A\":\"A_107\"}": {"primary": 107.0, "guardrails": {"error_rate": 0.01}}
+  }
+}
