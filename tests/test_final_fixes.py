@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import eval_loop.advisor as advisor_mod
 import eval_loop.controller as controller_mod
 from eval_loop.__main__ import main as cli_main
 from eval_loop.advisor import Advisor
@@ -601,8 +602,8 @@ class TestFinalFixes(unittest.TestCase):
             run_nolock = tmp_path / "run_nolock"
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(controller_mod, "fcntl", None),
-                    mock.patch.object(controller_mod, "msvcrt", None),
+                    mock.patch.object(advisor_mod, "fcntl", None),
+                    mock.patch.object(advisor_mod, "msvcrt", None),
                 ):
                     with self.assertRaises(DeclarationError):
                         EvalLoopController(decl_nolock, Advisor(mode="unavailable"), run_nolock).run()

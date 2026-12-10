@@ -10,9 +10,28 @@ from typing import Any, Callable
 
 from .rules import MAX_EXCLUDE_PATTERNS, canonical_json
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None  # type: ignore[assignment]
+
 
 class DeclarationError(Exception):
     """Raised when an experiment or advice declaration is invalid (CLI exit code 2)."""
+
+
+def lock_kind() -> str:
+    """Return the available file lock backend ('flock' or 'msvcrt'), or raise DeclarationError."""
+    if fcntl is not None:
+        return "flock"
+    if msvcrt is not None:
+        return "msvcrt"
+    raise DeclarationError("no file lock available for the holdout history file")
 
 
 class ReplanScopeError(Exception):

@@ -11,8 +11,9 @@
 - Resuming after a recorded `combination_plan` in the crash window before combination search starts records a declined `combination_plan` entry when new advice differs.
 - Event log scanning rejects JSON lines that are not objects or have no string `type`, exiting with code 2 and a clear message.
 - Split `_resolve_combination_plan` into path-specific helpers along with shared `_combination_plan_payload` and `_excluded_tuple_fields` helpers.
-- Stale event log tail repair refuses to write and raises `ValueError` if `events.jsonl` changed size since it was opened.
+- Event log tail repair and append operations use an exclusive file lock, and stale repair refuses to write and raises `ValueError` if `events.jsonl` changed size or tail bytes since it was opened.
 - The controller checks that a file lock module (`fcntl` or `msvcrt`) is available before running baseline or tuning trials.
+- On Windows, a failed unlock of the holdout history file exits with code 2 after the row is written, and a resume is safe.
 - Report limitations include `exclusion_work_limit` stops along with the recorded `fallback_reason` text.
 
 ## 0.1.0

@@ -12,20 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:
-    msvcrt = None  # type: ignore[assignment]
-
+from . import advisor as _lock_mod
 from .advisor import (
     Advisor,
     DeclarationError,
     ReplanScopeError,
+    lock_kind,
     validate_combination_replan,
     validate_lever_replan,
 )
@@ -628,22 +620,17 @@ class EvalLoopController:
             self.decl.holdout_dataset_path,
             run_dir=self.run_dir,
         )
-        if fcntl is not None:
-            lock_kind = "flock"
-        elif msvcrt is not None:
-            lock_kind = "msvcrt"
-        else:
-            raise DeclarationError("no file lock available for the holdout history file")
+        kind = lock_kind()
 
         hpath.parent.mkdir(parents=True, exist_ok=True)
         with hpath.open("a+", encoding="utf-8") as f:
             fd = f.fileno()
-            if lock_kind == "flock":
-                fcntl.flock(fd, fcntl.LOCK_EX)
+            if kind == "flock":
+                _lock_mod.fcntl.flock(fd, _lock_mod.fcntl.LOCK_EX)
             else:
                 f.seek(0)
                 try:
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    _lock_mod.msvcrt.locking(fd, _lock_mod.msvcrt.LK_LOCK, 1)
                 except OSError as exc:
                     raise DeclarationError(
                         f"could not lock the holdout history file: {exc}"
@@ -689,18 +676,18 @@ class EvalLoopController:
                 in_flight_exc = True
                 raise
             finally:
-                if lock_kind == "flock":
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                if kind == "flock":
+                    _lock_mod.fcntl.flock(fd, _lock_mod.fcntl.LOCK_UN)
                 else:
                     try:
                         f.seek(0)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        _lock_mod.msvcrt.locking(fd, _lock_mod.msvcrt.LK_UNLCK, 1)
                     except OSError as exc:
                         if not in_flight_exc:
                             raise DeclarationError(
                                 f"could not unlock the holdout history file: {exc}"
                             ) from exc
-        return seen_by_other, hpath, lock_kind
+        return seen_by_other, hpath, kind
 
     def _ensure_holdout_history_recorded(
         self,
@@ -1113,8 +1100,7 @@ class EvalLoopController:
         """Execute (or resume) the full evaluation loop and return the generated report dict."""
         if stop_at is not None and stop_at != "combination-plan":
             raise DeclarationError(f"Unsupported stop_at target: {stop_at!r}")
-        if fcntl is None and msvcrt is None:
-            raise DeclarationError("no file lock available for the holdout history file")
+        lock_kind()
         state = self._reconstruct_state()
         self.store.repair_tail()
 
@@ -1448,16 +1434,18 @@ class EvalLoopController:
                             f"actual={actual_holdout_digest}"
                         )
 
-                    previously_seen, hpath, lock_kind = self._check_and_record_holdout_history(
-                        self._holdout_digest,
-                        frozen_digest,
+                    previously_seen, hpath, history_lock_kind = (
+                        self._check_and_record_holdout_history(
+                            self._holdout_digest,
+                            frozen_digest,
+                        )
                     )
                     prior_use_status = "previously_seen" if previously_seen else "fresh"
 
                     self._holdout_opened = True
                     history_scope: dict[str, str] = {
                         "scope": f"shared history file ({hpath.name})",
-                        "lock": lock_kind,
+                        "lock": history_lock_kind,
                     }
                     holdout_open_ev = self.store.append(
                         "holdout_open",
@@ -2523,7 +2511,10 @@ class EvalLoopController:
             self.store.append("loop_stop", stop_payload)
             return incumbent
 
-        stop_reason = "exhausted"
+        exclusion_fallback_reason: str | None = ls.get("exclusion_fallback_reason")
+        stop_reason = (
+            "exclusion_work_limit" if exclusion_fallback_reason is not None else "exhausted"
+        )
         already_stopped = False
         if trials_used >= self.decl.combination_cap:
             stop_reason = "loop_cap"
@@ -2540,12 +2531,8 @@ class EvalLoopController:
         buffer_limit = min(remaining_cap, remaining_total)
 
         queue_cands: list[CombinationCandidate] = []
-        exclusion_fallback_reason: str | None = None
         if not already_stopped and buffer_limit > 0:
             if ls["queue_override"] is not None:
-                exclusion_fallback_reason = ls.get("exclusion_fallback_reason")
-                if exclusion_fallback_reason is not None:
-                    stop_reason = "exclusion_work_limit"
                 for item in ls["queue_override"]:
                     if not isinstance(item, dict):
                         continue

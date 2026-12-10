@@ -5,14 +5,17 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import eval_loop.advisor as advisor_mod
 import eval_loop.controller as controller_mod
 from eval_loop.__main__ import main as cli_main
 from eval_loop.advisor import Advisor
@@ -300,17 +303,19 @@ class TestItem3HistoryLockWithoutFcntl(unittest.TestCase):
             run_dir = tmp_path / "run_msvcrt"
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(controller_mod, "fcntl", None),
-                    mock.patch.object(controller_mod, "msvcrt", FakeMsvcrt, create=True),
+                    mock.patch.object(advisor_mod, "fcntl", None),
+                    mock.patch.object(advisor_mod, "msvcrt", FakeMsvcrt, create=True),
                 ):
                     EvalLoopController(decl, Advisor(mode="unavailable"), run_dir).run()
 
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0][1], FakeMsvcrt.LK_LOCK)
-            self.assertEqual(calls[0][2], 1)
-            self.assertEqual(calls[1][1], FakeMsvcrt.LK_UNLCK)
-            self.assertEqual(calls[1][2], 1)
-            self.assertEqual(calls[0][0], calls[1][0])
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertEqual(len(calls) % 2, 0)
+            for idx in range(0, len(calls), 2):
+                self.assertEqual(calls[idx][1], FakeMsvcrt.LK_LOCK)
+                self.assertEqual(calls[idx][2], 1)
+                self.assertEqual(calls[idx + 1][1], FakeMsvcrt.LK_UNLCK)
+                self.assertEqual(calls[idx + 1][2], 1)
+                self.assertEqual(calls[idx][0], calls[idx + 1][0])
 
             events = read_events(run_dir / "events.jsonl")
             ho = next(e for e in events if e["type"] == "holdout_open")
@@ -331,8 +336,8 @@ class TestItem3HistoryLockWithoutFcntl(unittest.TestCase):
             err_buf = io.StringIO()
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(controller_mod, "fcntl", None),
-                    mock.patch.object(controller_mod, "msvcrt", None, create=True),
+                    mock.patch.object(advisor_mod, "fcntl", None),
+                    mock.patch.object(advisor_mod, "msvcrt", None, create=True),
                     mock.patch(
                         "fixtures.oracle_harness.evaluate", wraps=oracle_harness.evaluate
                     ) as m_eval,
@@ -883,14 +888,6 @@ class TestReviewRound1(unittest.TestCase):
     def test_msvcrt_lock_contention_exits_2_and_preserves_history(self) -> None:
         scenario = _two_lever_scenario()
 
-        class FakeMsvcrt:
-            LK_LOCK = 1
-            LK_UNLCK = 0
-
-            @staticmethod
-            def locking(fd: int, mode: int, nbytes: int) -> None:
-                raise OSError("Resource deadlock avoided")
-
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             hist_path = tmp_path / "holdout-history.jsonl"
@@ -898,6 +895,17 @@ class TestReviewRound1(unittest.TestCase):
                 json.dumps({"holdout_digest": "prior-digest", "run_id": "prior-run"}) + "\n"
             ).encode("utf-8")
             hist_path.write_bytes(initial_bytes)
+            hist_stat = os.stat(hist_path)
+
+            class FakeMsvcrt:
+                LK_LOCK = 1
+                LK_UNLCK = 0
+
+                @staticmethod
+                def locking(fd: int, mode: int, nbytes: int) -> None:
+                    fd_stat = os.fstat(fd)
+                    if (fd_stat.st_dev, fd_stat.st_ino) == (hist_stat.st_dev, hist_stat.st_ino):
+                        raise OSError("Resource deadlock avoided")
 
             exp_path = tmp_path / "exp.json"
             exp_path.write_text(
@@ -908,8 +916,8 @@ class TestReviewRound1(unittest.TestCase):
             err_buf = io.StringIO()
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(controller_mod, "fcntl", None),
-                    mock.patch.object(controller_mod, "msvcrt", FakeMsvcrt, create=True),
+                    mock.patch.object(advisor_mod, "fcntl", None),
+                    mock.patch.object(advisor_mod, "msvcrt", FakeMsvcrt, create=True),
                     contextlib.redirect_stderr(err_buf),
                 ):
                     rc = cli_main(
@@ -1091,18 +1099,26 @@ class TestReviewRound2(unittest.TestCase):
     def test_msvcrt_unlock_oserror_exits_2_without_traceback_and_keeps_in_flight_exc(self) -> None:
         scenario = _two_lever_scenario()
 
-        class FakeMsvcrt:
-            LK_LOCK = 1
-            LK_UNLCK = 0
-
-            @staticmethod
-            def locking(fd: int, mode: int, nbytes: int) -> None:
-                if mode == FakeMsvcrt.LK_UNLCK:
-                    raise OSError("unlock failed")
-
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             hist_path = tmp_path / "holdout-history.jsonl"
+            corrupt_hist = tmp_path / "corrupt-history.jsonl"
+
+            class FakeMsvcrt:
+                LK_LOCK = 1
+                LK_UNLCK = 0
+
+                @staticmethod
+                def locking(fd: int, mode: int, nbytes: int) -> None:
+                    if mode != FakeMsvcrt.LK_UNLCK:
+                        return
+                    fd_stat = os.fstat(fd)
+                    for target in (hist_path, corrupt_hist):
+                        if target.exists():
+                            t_stat = os.stat(target)
+                            if (fd_stat.st_dev, fd_stat.st_ino) == (t_stat.st_dev, t_stat.st_ino):
+                                raise OSError("unlock failed")
+
             exp_path = tmp_path / "exp.json"
             exp_path.write_text(
                 json.dumps(_base_decl(tmp_path, holdout_history_path=str(hist_path))),
@@ -1112,8 +1128,8 @@ class TestReviewRound2(unittest.TestCase):
             err_buf = io.StringIO()
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(controller_mod, "fcntl", None),
-                    mock.patch.object(controller_mod, "msvcrt", FakeMsvcrt, create=True),
+                    mock.patch.object(advisor_mod, "fcntl", None),
+                    mock.patch.object(advisor_mod, "msvcrt", FakeMsvcrt, create=True),
                     contextlib.redirect_stderr(err_buf),
                 ):
                     rc = cli_main(
@@ -1125,15 +1141,14 @@ class TestReviewRound2(unittest.TestCase):
             self.assertNotIn("Traceback", err_buf.getvalue())
 
             # When another exception is already in flight, unlock OSError must not replace it.
-            corrupt_hist = tmp_path / "corrupt-history.jsonl"
             corrupt_hist.write_text("{not json\n", encoding="utf-8")
             decl_corrupt = load_declaration(
                 _base_decl(tmp_path, holdout_history_path=str(corrupt_hist))
             )
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(controller_mod, "fcntl", None),
-                    mock.patch.object(controller_mod, "msvcrt", FakeMsvcrt, create=True),
+                    mock.patch.object(advisor_mod, "fcntl", None),
+                    mock.patch.object(advisor_mod, "msvcrt", FakeMsvcrt, create=True),
                 ):
                     with self.assertRaises(HoldoutIntegrityError):
                         EvalLoopController(
@@ -1182,6 +1197,281 @@ class TestReviewRound2(unittest.TestCase):
             self.assertIn(fallback_reason, limitations_text)
             md_text = (run_dir / "report.md").read_text(encoding="utf-8")
             self.assertIn(fallback_reason, md_text)
+
+
+class TestReviewRound3(unittest.TestCase):
+    """Review round 3 regression tests."""
+
+    def _valid_declaration_event(self) -> dict:
+        return {
+            "schema_version": "1.0",
+            "run_id": "r-review-3",
+            "seq": 1,
+            "type": "declaration",
+            "time": "2026-01-01T00:00:00.000000Z",
+            "experiment_id": "review-round-3",
+        }
+
+    def test_case_a_same_size_partial_tail_refuses_and_preserves_event(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_case_a"
+            run_dir.mkdir()
+            events_path = run_dir / "events.jsonl"
+
+            payload_a = {"decision": "retain_baseline", "reason": "from_a", "pad": "x" * 64}
+            sample_a = {
+                "schema_version": "1.0",
+                "run_id": "r-review-3",
+                "seq": 2,
+                "type": "report",
+                "time": "2026-01-01T00:00:00.000000Z",
+                **payload_a,
+            }
+            p = len((json.dumps(sample_a, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
+            partial_prefix = b'{"seq": 2, "type": "partial", "pad": "'
+            self.assertGreater(p, len(partial_prefix))
+            partial_tail = partial_prefix + b"z" * (p - len(partial_prefix))
+            self.assertEqual(len(partial_tail), p)
+
+            decl_bytes = (
+                json.dumps(self._valid_declaration_event(), sort_keys=True, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            events_path.write_bytes(decl_bytes + partial_tail)
+            original_size = events_path.stat().st_size
+
+            store_a = EventStore(run_dir)
+            store_b = EventStore(run_dir)
+
+            store_a.append("report", payload_a)
+            self.assertEqual(events_path.stat().st_size, original_size)
+
+            with self.assertRaisesRegex(
+                ValueError, "events.jsonl changed since it was opened; reopen the run"
+            ):
+                store_b.append("report", {"decision": "retain_baseline", "reason": "from_b"})
+
+            raw_lines = events_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(raw_lines), 2)
+            parsed = [json.loads(line) for line in raw_lines]
+            self.assertEqual(parsed[0]["type"], "declaration")
+            self.assertEqual(parsed[1]["type"], "report")
+            self.assertEqual(parsed[1]["reason"], "from_a")
+            self.assertEqual(parsed[1]["pad"], "x" * 64)
+
+    def test_case_b_lock_serializes_repair_and_concurrent_append(self) -> None:
+        # Part 1: Another store attempting to append between B's size check and B's
+        # truncate must be serialized by the exclusive lock rather than overwritten.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_case_b1"
+            run_dir.mkdir()
+            events_path = run_dir / "events.jsonl"
+            decl_bytes = (
+                json.dumps(self._valid_declaration_event(), sort_keys=True, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            events_path.write_bytes(decl_bytes + b'{"seq": 2, "type": "base')
+
+            store_a = EventStore(run_dir)
+            store_b = EventStore(run_dir)
+
+            a_error: list[BaseException] = []
+            a_started = threading.Event()
+            a_blocked = False
+            a_thread: threading.Thread | None = None
+            triggered = False
+
+            def run_a() -> None:
+                a_started.set()
+                try:
+                    store_a.append("report", {"decision": "retain_baseline", "reason": "from_a"})
+                except BaseException as exc:
+                    a_error.append(exc)
+
+            real_stat = os.stat
+            real_fstat = os.fstat
+            main_tid = threading.get_ident()
+
+            def trigger_a_after_check() -> None:
+                nonlocal triggered, a_blocked, a_thread
+                if triggered or threading.get_ident() != main_tid:
+                    return
+                triggered = True
+                a_thread = threading.Thread(target=run_a)
+                a_thread.start()
+                a_started.wait(timeout=2.0)
+                a_thread.join(timeout=0.1)
+                a_blocked = a_thread.is_alive()
+
+            stat_calls = 0
+
+            def wrapped_stat(path, *args, **kwargs):
+                nonlocal stat_calls
+                res = real_stat(path, *args, **kwargs)
+                if Path(path) == events_path and threading.get_ident() == main_tid:
+                    stat_calls += 1
+                    # First os.stat is Path.exists(); second is the size check in repair_tail.
+                    if stat_calls == 2:
+                        trigger_a_after_check()
+                return res
+
+            def wrapped_fstat(fd, *args, **kwargs):
+                res = real_fstat(fd, *args, **kwargs)
+                if events_path.exists():
+                    ev_st = real_stat(events_path)
+                    if (res.st_dev, res.st_ino) == (ev_st.st_dev, ev_st.st_ino):
+                        trigger_a_after_check()
+                return res
+
+            with (
+                mock.patch("os.stat", side_effect=wrapped_stat),
+                mock.patch("os.fstat", side_effect=wrapped_fstat),
+            ):
+                store_b.repair_tail()
+
+            self.assertIsNotNone(a_thread)
+            assert a_thread is not None
+            a_thread.join(timeout=2.0)
+            self.assertFalse(a_thread.is_alive())
+            self.assertTrue(a_blocked, "store_a.append must wait for store_b's exclusive lock")
+            self.assertEqual(len(a_error), 1)
+            self.assertIsInstance(a_error[0], ValueError)
+
+            # Part 2: While store_a holds the lock across repair + append, store_b.repair_tail
+            # must wait until store_a finishes, then refuse and keep A's event intact.
+            run_dir2 = Path(tmp) / "run_case_b2"
+            run_dir2.mkdir()
+            events_path2 = run_dir2 / "events.jsonl"
+            events_path2.write_bytes(decl_bytes + b'{"seq": 2, "type": "base')
+
+            store_a2 = EventStore(run_dir2)
+            store_b2 = EventStore(run_dir2)
+
+            b_error: list[BaseException] = []
+            b_started = threading.Event()
+            b_blocked = False
+            b_thread: threading.Thread | None = None
+            fsync_triggered = False
+            real_fsync = os.fsync
+
+            def run_b() -> None:
+                b_started.set()
+                try:
+                    store_b2.repair_tail()
+                except BaseException as exc:
+                    b_error.append(exc)
+
+            def wrapped_fsync(fd: int) -> None:
+                nonlocal fsync_triggered, b_blocked, b_thread
+                real_fsync(fd)
+                if not fsync_triggered and threading.get_ident() == main_tid:
+                    fsync_triggered = True
+                    b_thread = threading.Thread(target=run_b)
+                    b_thread.start()
+                    b_started.wait(timeout=2.0)
+                    b_thread.join(timeout=0.1)
+                    b_blocked = b_thread.is_alive()
+
+            with mock.patch("os.fsync", side_effect=wrapped_fsync):
+                store_a2.append("report", {"decision": "retain_baseline", "reason": "from_a2"})
+
+            self.assertIsNotNone(b_thread)
+            assert b_thread is not None
+            b_thread.join(timeout=2.0)
+            self.assertFalse(b_thread.is_alive())
+            self.assertTrue(b_blocked, "store_b.repair_tail must wait for store_a's exclusive lock")
+            self.assertEqual(len(b_error), 1)
+            self.assertIsInstance(b_error[0], ValueError)
+
+            raw_lines2 = events_path2.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(raw_lines2), 2)
+            parsed2 = [json.loads(line) for line in raw_lines2]
+            self.assertEqual(parsed2[0]["type"], "declaration")
+            self.assertEqual(parsed2[1]["type"], "report")
+            self.assertEqual(parsed2[1]["reason"], "from_a2")
+
+    def test_resume_keeps_exclusion_fallback_reason_when_budget_stop_already_true(self) -> None:
+        scenario = _two_lever_scenario()
+        # Make (A1, B1) miss vs incumbent (A1, B0 at 110.0) so combination loop pauses after trial 1.
+        scenario["table"]['{"A":"A1","B":"B1"}'] = {"primary": 100.0}
+        # Each tuning evaluation has 3 seeds * cost_per_seed (1.0) = 3.0.
+        # Baseline (3.0) + 4 lever trials (12.0) + 2 combination trials (6.0) = 21.0.
+        # With reserved_validation = 2 * 3.0 = 6.0, cost_ceiling = 27.0 funds trial 2
+        # (18.0 + 3.0 + 6.0 <= 27.0) and exhausts the budget right after trial 2
+        # (21.0 + 3.0 + 6.0 > 27.0) while one allowed candidate remains in the queue.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            decl_dict = _base_decl(
+                tmp_path,
+                combination_cap=10,
+                miss_threshold=1,
+                cost_ceiling=27.0,
+            )
+            decl_dict["harness"]["cost_bound_per_eval"] = 3.0
+            decl = load_declaration(decl_dict)
+            advisor = Advisor(
+                mode="recorded",
+                advice_data={
+                    "combination_plan": {
+                        "reason": "Hit work limit after three allowed candidates",
+                        "levers": ["A", "B"],
+                        "exclude": [
+                            {"A": "A1", "B": "B0"},
+                            {"A": "A2", "B": "B2"},
+                            {"A": "A0", "B": "B1"},
+                        ],
+                    }
+                },
+            )
+            run_dir_full = tmp_path / "run_full"
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(
+                        controller_mod, "count_excluded_combination_tuples", return_value=None
+                    ),
+                    mock.patch.object(controller_mod, "MAX_EXCLUSION_COUNT_STEPS", 3),
+                ):
+                    EvalLoopController(decl, advisor, run_dir_full).run()
+
+            full_events = read_events(run_dir_full / "events.jsonl")
+            full_stop = next(
+                e
+                for e in full_events
+                if e["type"] == "loop_stop" and e["loop_id"] == "combination"
+            )
+            self.assertEqual(full_stop["stop_reason"], "cost_ceiling")
+            self.assertTrue(full_stop.get("fallback_reason"))
+
+            # Crash right after the post-replan combination result that exhausted cost_ceiling.
+            last_combo_result_idx = max(
+                i
+                for i, e in enumerate(full_events)
+                if e["type"] == "result" and e.get("loop_id") == "combination"
+            )
+            run_dir_resumed = tmp_path / "run_resumed"
+            run_dir_resumed.mkdir()
+            (run_dir_resumed / "events.jsonl").write_text(
+                "\n".join(
+                    json.dumps(e, sort_keys=True) for e in full_events[: last_combo_result_idx + 1]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(
+                        controller_mod, "count_excluded_combination_tuples", return_value=None
+                    ),
+                    mock.patch.object(controller_mod, "MAX_EXCLUSION_COUNT_STEPS", 3),
+                ):
+                    EvalLoopController(decl, advisor, run_dir_resumed).run()
+
+            resumed_events = read_events(run_dir_resumed / "events.jsonl")
+            resumed_stop = next(
+                e
+                for e in resumed_events
+                if e["type"] == "loop_stop" and e["loop_id"] == "combination"
+            )
+            self.assertEqual(resumed_stop["stop_reason"], "cost_ceiling")
+            self.assertEqual(resumed_stop.get("fallback_reason"), full_stop["fallback_reason"])
 
 
 if __name__ == "__main__":
