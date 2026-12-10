@@ -425,4 +425,14 @@ How to read this event: on a fresh holdout, the frozen candidate scored `117.0` 
 - The `gain >= min_gain` and `gain > spread` rule is a conservative, reproducible noise screen. It is not a statistical significance test.
 - This repository contains synthetic datasets and synthetic expected results only.
 - Keep real datasets and generated runs in `runs/` or a private path outside the repository. Both `runs/` and `.eval-loop/` are listed in `.gitignore`.
-- Holdout prior-use checks cover only the configured local history file. Independent or missing history files cannot prove first use across machines. The holdout history lock works on POSIX only, so concurrent access to a shared holdout history file is safe on POSIX only.
+- Holdout prior-use checks cover only the configured local history file. Independent or missing history files cannot prove first use across machines.
+
+## Changes in 0.1.1
+
+1. Resumed default combination searches replay the `included_levers` list recorded in `loop_start` instead of recomputing default levers.
+2. Combination search skips walking the Cartesian product when all tuples are excluded and stops after `MAX_EXCLUSION_COUNT_STEPS` consecutive excluded candidates when the exact count is unknown, recording the fallback reason.
+3. Holdout history locking uses `fcntl.flock` on POSIX, falls back to `msvcrt.locking` on Windows, records the lock backend, and fails closed with exit code 2 when no file lock is available.
+4. `EventStore` defers tail truncation and trailing-newline repair to `repair_tail()`, called only after resumed declaration and holdout history path checks pass.
+5. Cost gates use a shared relative tolerance helper (`1e-9`) instead of a fixed `1e-12` absolute allowance.
+6. Resuming after a recorded `combination_plan` and before the first combination reservation records a declined entry (`"combination plan already recorded"`) when new advice differs.
+7. Event scanning rejects complete JSON lines that are not objects or lack a string `type` with a `ValueError` so the CLI exits 2 without a traceback.

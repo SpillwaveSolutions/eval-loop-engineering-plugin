@@ -63,19 +63,13 @@ class EventStore:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.events_path = self.run_dir / "events.jsonl"
         self.events: list[dict[str, Any]] = []
+        self._pending_truncate_offset: int | None = None
+        self._pending_trailing_newline: bool = False
 
         if self.events_path.exists():
             events, truncate_offset, needs_trailing_newline = _scan_events_file(self.events_path)
-            if truncate_offset is not None:
-                with self.events_path.open("r+b") as wf:
-                    wf.truncate(truncate_offset)
-                    wf.flush()
-                    os.fsync(wf.fileno())
-            elif needs_trailing_newline:
-                with self.events_path.open("ab") as wf:
-                    wf.write(b"\n")
-                    wf.flush()
-                    os.fsync(wf.fileno())
+            self._pending_truncate_offset = truncate_offset
+            self._pending_trailing_newline = needs_trailing_newline
             self.events = events
             if self.events:
                 self.run_id = str(self.events[0]["run_id"])
@@ -86,6 +80,26 @@ class EventStore:
         else:
             self.run_id = run_id or str(uuid.uuid4())
             self._next_seq = 1
+
+    def repair_tail(self) -> None:
+        """Apply any pending tail truncation or trailing newline repair."""
+        if not self.events_path.exists():
+            self._pending_truncate_offset = None
+            self._pending_trailing_newline = False
+            return
+        if self._pending_truncate_offset is not None:
+            with self.events_path.open("r+b") as wf:
+                wf.truncate(self._pending_truncate_offset)
+                wf.flush()
+                os.fsync(wf.fileno())
+            self._pending_truncate_offset = None
+            self._pending_trailing_newline = False
+        elif self._pending_trailing_newline:
+            with self.events_path.open("ab") as wf:
+                wf.write(b"\n")
+                wf.flush()
+                os.fsync(wf.fileno())
+            self._pending_trailing_newline = False
 
     def append(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append a single versioned event and flush to disk."""
@@ -153,6 +167,11 @@ def _scan_events_file(
                 raise ValueError(
                     f"Invalid JSON on line {line_no} of {events_path}: {exc}"
                 ) from exc
+            if not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or not obj["type"]:
+                if not has_newline:
+                    truncate_offset = offset
+                    break
+                raise ValueError(f"events.jsonl line {line_no}: event has no type")
             events.append(obj)
     needs_trailing_newline = (
         truncate_offset is None and saw_any_bytes and not last_raw_ended_with_newline
@@ -230,6 +249,7 @@ def _normalize_value(
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         is_declaration = top_level and obj.get("type") == "declaration"
+        is_holdout_open = top_level and obj.get("type") == "holdout_open"
         for k, v in obj.items():
             if top_level and k in _VOLATILE_KEYS:
                 continue
@@ -240,6 +260,14 @@ def _normalize_value(
                 and norm_v == "<HISTORY_DIR>/holdout-history.jsonl"
             ):
                 continue
+            if (
+                is_holdout_open
+                and k == "history_scope"
+                and isinstance(norm_v, dict)
+                and "scope" in norm_v
+                and norm_v.get("lock") in ("flock", "msvcrt")
+            ):
+                norm_v = norm_v["scope"]
             out[k] = norm_v
         return out
     if isinstance(obj, list):
