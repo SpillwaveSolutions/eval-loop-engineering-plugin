@@ -590,9 +590,19 @@ class EvalLoopController:
                 raise HoldoutIntegrityError(
                     f"Corrupt holdout history entry on line {line_no}: expected JSON object"
                 )
-            if rec.get("holdout_digest") != holdout_digest:
+            if (
+                not isinstance(rec.get("holdout_digest"), str)
+                or not rec["holdout_digest"]
+                or not isinstance(rec.get("run_id"), str)
+                or not rec["run_id"]
+            ):
+                raise HoldoutIntegrityError(
+                    f"Corrupt holdout history entry on line {line_no}: "
+                    "missing 'holdout_digest' or 'run_id'"
+                )
+            if rec["holdout_digest"] != holdout_digest:
                 continue
-            if rec.get("run_id") == self.store.run_id:
+            if rec["run_id"] == self.store.run_id:
                 seen_by_self = True
             else:
                 seen_by_other = True
@@ -616,6 +626,21 @@ class EvalLoopController:
             if fcntl is not None:
                 fcntl.flock(f.fileno(), fcntl.LOCK_EX)
             try:
+                hist_stat = os.fstat(f.fileno())
+                hist_id = (hist_stat.st_dev, hist_stat.st_ino)
+                for protected_name, protected_path in (
+                    ("tuning_dataset", self.decl.tuning_dataset_path),
+                    ("holdout_dataset", self.decl.holdout_dataset_path),
+                    ("events.jsonl", self.store.events_path),
+                ):
+                    try:
+                        p_stat = os.stat(protected_path)
+                    except FileNotFoundError:
+                        continue
+                    if (p_stat.st_dev, p_stat.st_ino) == hist_id:
+                        raise DeclarationError(
+                            f"holdout history file is the same file as {protected_name}"
+                        )
                 f.seek(0)
                 seen_by_other, seen_by_self = self._scan_holdout_history_file(f, holdout_digest)
                 if not seen_by_self:
@@ -626,6 +651,13 @@ class EvalLoopController:
                         "frozen_config_digest": frozen_config_digest,
                     }
                     f.seek(0, os.SEEK_END)
+                    size = os.fstat(f.fileno()).st_size
+                    if size > 0:
+                        f.buffer.seek(size - 1)
+                        last_byte = f.buffer.read(1)
+                        f.seek(0, os.SEEK_END)
+                        if last_byte != b"\n":
+                            f.write("\n")
                     f.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
                     f.flush()
                     os.fsync(f.fileno())
