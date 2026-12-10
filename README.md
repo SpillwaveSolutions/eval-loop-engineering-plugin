@@ -50,6 +50,14 @@ Run the shipped synthetic demo from any working directory. It runs the controlle
 
 ### Claude Code
 
+`CLAUDE_PLUGIN_ROOT` is not set in the Claude Code Bash tool. The skill resolves the launcher from the installed plugin directory, which is two directories above `skills/eval-loop/SKILL.md`, by default `~/.claude/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/<version>/scripts/eval_loop.py`:
+
+```bash
+python3 ~/.claude/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/0.1.1/scripts/eval_loop.py demo --run-dir runs/demo-claude/run
+```
+
+If `CLAUDE_PLUGIN_ROOT` is set in your environment, you can run:
+
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/eval_loop.py" demo --run-dir runs/demo-claude/run
 ```
@@ -59,7 +67,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/eval_loop.py" demo --run-dir runs/demo-cl
 Run the launcher from the installed plugin directory (by default under `~/.codex/plugins/cache/`):
 
 ```bash
-python3 ~/.codex/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/0.1.0/scripts/eval_loop.py demo --run-dir runs/demo-codex/run
+python3 ~/.codex/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/0.1.1/scripts/eval_loop.py demo --run-dir runs/demo-codex/run
 ```
 
 ### Grok Build
@@ -427,12 +435,6 @@ How to read this event: on a fresh holdout, the frozen candidate scored `117.0` 
 - Keep real datasets and generated runs in `runs/` or a private path outside the repository. Both `runs/` and `.eval-loop/` are listed in `.gitignore`.
 - Holdout prior-use checks cover only the configured local history file. Independent or missing history files cannot prove first use across machines.
 
-## Changes in 0.1.1
+## Changelog
 
-1. Resumed default combination searches replay the `included_levers` list recorded in `loop_start` instead of recomputing default levers.
-2. Combination search skips walking the Cartesian product when all tuples are excluded and stops after `MAX_EXCLUSION_COUNT_STEPS` consecutive excluded candidates when the exact count is unknown, recording the fallback reason.
-3. Holdout history locking uses `fcntl.flock` on POSIX, falls back to `msvcrt.locking` on Windows, records the lock backend, and fails closed with exit code 2 when no file lock is available.
-4. `EventStore` defers tail truncation and trailing-newline repair to `repair_tail()`, called only after resumed declaration and holdout history path checks pass.
-5. Cost gates use a shared relative tolerance helper (`1e-9`) instead of a fixed `1e-12` absolute allowance.
-6. Resuming after a recorded `combination_plan` and before the first combination reservation records a declined entry (`"combination plan already recorded"`) when new advice differs.
-7. Event scanning rejects complete JSON lines that are not objects or lack a string `type` with a `ValueError` so the CLI exits 2 without a traceback.
+See [CHANGELOG.md](CHANGELOG.md) for release notes.

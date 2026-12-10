@@ -1982,6 +1982,8 @@ class EvalLoopController:
             },
         )
 
+    _EXCLUDED_TOO_EXPENSIVE_REASON = "exact exclusion count exceeded work bound"
+
     @staticmethod
     def _advice_plan_payload(plan_adv: Any) -> dict[str, Any]:
         return {
@@ -1991,149 +1993,198 @@ class EvalLoopController:
             "order": plan_adv.order,
         }
 
-    def _resolve_combination_plan(
+    @staticmethod
+    def _excluded_tuple_fields(
+        excluded_count: int | None,
+        excluded_reason: str | None,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {"excluded_tuples": excluded_count}
+        if excluded_count is None:
+            fields["search_space_excluded"] = None
+            fields["excluded_tuples_reason"] = excluded_reason
+        return fields
+
+    @classmethod
+    def _combination_plan_payload(
+        cls,
+        *,
+        source: str,
+        reason: str | None,
+        levers: list[str],
+        exclude: list[dict[str, Any]],
+        order: list[dict[str, Any]],
+        declined: list[dict[str, Any]],
+        search_space_size: int,
+        excluded_count: int | None,
+        excluded_reason: str | None,
+        default_plan: dict[str, Any],
+        plan_digest: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source": source,
+            "reason": reason,
+            "levers": list(levers),
+            "exclude": exclude,
+            "order": order,
+            "declined": declined,
+            "search_space_size": search_space_size,
+            "default_plan": default_plan,
+        }
+        payload.update(cls._excluded_tuple_fields(excluded_count, excluded_reason))
+        if plan_digest is not None:
+            payload["plan_digest"] = plan_digest
+        return payload
+
+    def _resolve_existing_combination_plan(
         self,
         shortlists: dict[str, list[ShortlistEntry]],
-        baseline: Measurement,
+        summary: dict[str, Any],
         *,
-        existing_plan: dict[str, Any] | None,
-        has_checkpoint: bool,
-        combo_started: bool = False,
-        recorded_included_levers: list[str] | None = None,
+        existing_plan: dict[str, Any],
+        combo_started: bool,
     ) -> dict[str, Any]:
-        """Resolve the active combination plan (agent or default) and emit combination_plan if needed."""
-        summary = self._compute_default_combination_summary(shortlists, baseline)
+        default_included_levers: list[str] = summary["default_included_levers"]
+        default_plan: dict[str, Any] = summary["default_plan"]
+        chosen_levers = list(existing_plan.get("levers", default_included_levers))
+        applied_excludes = [dict(p) for p in existing_plan.get("exclude", [])]
+        explicit_order_cands: list[CombinationCandidate] = []
+        for cfg in existing_plan.get("order", []):
+            if not isinstance(cfg, dict):
+                continue
+            cand = build_combination_candidate(
+                cfg, shortlists, chosen_levers, self.decl.baseline_config
+            )
+            if cand is not None:
+                explicit_order_cands.append(cand)
+        search_space_size = count_combination_search_space(
+            shortlists, chosen_levers, self.decl.baseline_config
+        )
+        excluded_count: int | None = (
+            count_excluded_combination_tuples(
+                shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
+            )
+            if applied_excludes
+            else 0
+        )
+        excluded_reason: str | None = (
+            self._EXCLUDED_TOO_EXPENSIVE_REASON if excluded_count is None else None
+        )
+
+        plan_adv = self.advisor.get_combination_plan()
+        if plan_adv is not None:
+            adv_payload = self._advice_plan_payload(plan_adv)
+            adv_digest = sha256_canonical(adv_payload)
+            same_as_existing = (
+                existing_plan.get("source") == "agent"
+                and existing_plan.get("plan_digest") == adv_digest
+            )
+            if not same_as_existing:
+                decline_reason = (
+                    "combination search already started"
+                    if combo_started
+                    else "combination plan already recorded"
+                )
+                declined_payload = self._combination_plan_payload(
+                    source=existing_plan.get("source", "default"),
+                    reason=existing_plan.get("reason"),
+                    levers=chosen_levers,
+                    exclude=applied_excludes,
+                    order=[dict(c.config) for c in explicit_order_cands],
+                    declined=[
+                        {
+                            "part": "combination_plan",
+                            "item": adv_payload,
+                            "reason": decline_reason,
+                        }
+                    ],
+                    search_space_size=search_space_size,
+                    excluded_count=excluded_count,
+                    excluded_reason=excluded_reason,
+                    default_plan=default_plan,
+                    plan_digest=existing_plan.get("plan_digest"),
+                )
+                self.store.append("combination_plan", declined_payload)
+
+        return {
+            "summary": summary,
+            "lever_names": chosen_levers,
+            "applied_excludes": applied_excludes,
+            "explicit_order_cands": explicit_order_cands,
+            "search_space_size": search_space_size,
+            "excluded_count": excluded_count,
+            "excluded_reason": excluded_reason,
+            "plan_active": True,
+        }
+
+    def _resolve_started_default_combination_plan(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        summary: dict[str, Any],
+        *,
+        recorded_included_levers: list[str] | None,
+    ) -> dict[str, Any]:
+        default_included_levers: list[str] = summary["default_included_levers"]
+        default_plan: dict[str, Any] = summary["default_plan"]
+        chosen_levers = (
+            list(recorded_included_levers)
+            if recorded_included_levers is not None
+            else list(default_included_levers)
+        )
+        search_space_size = count_combination_search_space(
+            shortlists, chosen_levers, self.decl.baseline_config
+        )
+        plan_adv = self.advisor.get_combination_plan()
+        if plan_adv is not None:
+            self.store.append(
+                "combination_plan",
+                self._combination_plan_payload(
+                    source="default",
+                    reason=None,
+                    levers=chosen_levers,
+                    exclude=[],
+                    order=[],
+                    declined=[
+                        {
+                            "part": "combination_plan",
+                            "item": self._advice_plan_payload(plan_adv),
+                            "reason": "combination search already started",
+                        }
+                    ],
+                    search_space_size=search_space_size,
+                    excluded_count=0,
+                    excluded_reason=None,
+                    default_plan=default_plan,
+                ),
+            )
+        return {
+            "summary": summary,
+            "lever_names": chosen_levers,
+            "applied_excludes": [],
+            "explicit_order_cands": [],
+            "search_space_size": search_space_size,
+            "excluded_count": 0,
+            "excluded_reason": None,
+            "plan_active": False,
+        }
+
+    def _resolve_fresh_combination_plan(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        summary: dict[str, Any],
+        *,
+        has_checkpoint: bool,
+    ) -> dict[str, Any]:
         all_lever_names: list[str] = summary["all_lever_names"]
         default_included_levers: list[str] = summary["default_included_levers"]
         default_plan: dict[str, Any] = summary["default_plan"]
         baseline_key = canonical_json(self.decl.baseline_config)
-        excluded_too_expensive_reason = "exact exclusion count exceeded work bound"
-
-        if existing_plan is not None:
-            chosen_levers = list(existing_plan.get("levers", default_included_levers))
-            applied_excludes = [dict(p) for p in existing_plan.get("exclude", [])]
-            explicit_order_cands: list[CombinationCandidate] = []
-            for cfg in existing_plan.get("order", []):
-                if not isinstance(cfg, dict):
-                    continue
-                cand = build_combination_candidate(
-                    cfg, shortlists, chosen_levers, self.decl.baseline_config
-                )
-                if cand is not None:
-                    explicit_order_cands.append(cand)
-            search_space_size = count_combination_search_space(
-                shortlists, chosen_levers, self.decl.baseline_config
-            )
-            excluded_count: int | None = (
-                count_excluded_combination_tuples(
-                    shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
-                )
-                if applied_excludes
-                else 0
-            )
-            excluded_reason: str | None = (
-                excluded_too_expensive_reason if excluded_count is None else None
-            )
-
-            plan_adv = self.advisor.get_combination_plan()
-            if plan_adv is not None:
-                adv_payload = self._advice_plan_payload(plan_adv)
-                adv_digest = sha256_canonical(adv_payload)
-                same_as_existing = (
-                    existing_plan.get("source") == "agent"
-                    and existing_plan.get("plan_digest") == adv_digest
-                )
-                if not same_as_existing:
-                    decline_reason = (
-                        "combination search already started"
-                        if combo_started
-                        else "combination plan already recorded"
-                    )
-                    declined_payload: dict[str, Any] = {
-                        "source": existing_plan.get("source", "default"),
-                        "reason": existing_plan.get("reason"),
-                        "levers": list(chosen_levers),
-                        "exclude": applied_excludes,
-                        "order": [dict(c.config) for c in explicit_order_cands],
-                        "declined": [
-                            {
-                                "part": "combination_plan",
-                                "item": adv_payload,
-                                "reason": decline_reason,
-                            }
-                        ],
-                        "search_space_size": search_space_size,
-                        "excluded_tuples": excluded_count,
-                        "default_plan": default_plan,
-                    }
-                    if existing_plan.get("plan_digest") is not None:
-                        declined_payload["plan_digest"] = existing_plan["plan_digest"]
-                    if excluded_count is None:
-                        declined_payload["search_space_excluded"] = None
-                        declined_payload["excluded_tuples_reason"] = excluded_reason
-                    self.store.append("combination_plan", declined_payload)
-
-            return {
-                "summary": summary,
-                "lever_names": chosen_levers,
-                "applied_excludes": applied_excludes,
-                "explicit_order_cands": explicit_order_cands,
-                "search_space_size": search_space_size,
-                "excluded_count": excluded_count,
-                "excluded_reason": excluded_reason,
-                "plan_active": True,
-            }
-
-        if combo_started:
-            chosen_levers = (
-                list(recorded_included_levers)
-                if recorded_included_levers is not None
-                else list(default_included_levers)
-            )
-            applied_excludes = []
-            explicit_order_cands = []
-            search_space_size = count_combination_search_space(
-                shortlists, chosen_levers, self.decl.baseline_config
-            )
-            plan_adv = self.advisor.get_combination_plan()
-            if plan_adv is not None:
-                self.store.append(
-                    "combination_plan",
-                    {
-                        "source": "default",
-                        "reason": None,
-                        "levers": list(chosen_levers),
-                        "exclude": [],
-                        "order": [],
-                        "declined": [
-                            {
-                                "part": "combination_plan",
-                                "item": self._advice_plan_payload(plan_adv),
-                                "reason": "combination search already started",
-                            }
-                        ],
-                        "search_space_size": search_space_size,
-                        "excluded_tuples": 0,
-                        "default_plan": default_plan,
-                    },
-                )
-            return {
-                "summary": summary,
-                "lever_names": chosen_levers,
-                "applied_excludes": applied_excludes,
-                "explicit_order_cands": explicit_order_cands,
-                "search_space_size": search_space_size,
-                "excluded_count": 0,
-                "excluded_reason": None,
-                "plan_active": False,
-            }
 
         plan_adv = self.advisor.get_combination_plan()
         plan_digest: str | None = None
         if plan_adv is None:
             chosen_levers = list(default_included_levers)
-            applied_excludes = []
-            explicit_order_cands = []
+            applied_excludes: list[dict[str, Any]] = []
+            explicit_order_cands: list[CombinationCandidate] = []
             declined_parts: list[dict[str, Any]] = []
             source = "default"
             plan_reason: str | None = None
@@ -2290,32 +2341,31 @@ class EvalLoopController:
         search_space_size = count_combination_search_space(
             shortlists, chosen_levers, self.decl.baseline_config
         )
-        excluded_count = (
+        excluded_count: int | None = (
             count_excluded_combination_tuples(
                 shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
             )
             if applied_excludes
             else 0
         )
-        excluded_reason = excluded_too_expensive_reason if excluded_count is None else None
+        excluded_reason: str | None = (
+            self._EXCLUDED_TOO_EXPENSIVE_REASON if excluded_count is None else None
+        )
 
         if emit_plan:
-            plan_payload: dict[str, Any] = {
-                "source": source,
-                "reason": plan_reason,
-                "levers": list(chosen_levers),
-                "exclude": applied_excludes,
-                "order": [dict(c.config) for c in explicit_order_cands],
-                "declined": declined_parts,
-                "search_space_size": search_space_size,
-                "excluded_tuples": excluded_count,
-                "default_plan": default_plan,
-            }
-            if plan_digest is not None:
-                plan_payload["plan_digest"] = plan_digest
-            if excluded_count is None:
-                plan_payload["search_space_excluded"] = None
-                plan_payload["excluded_tuples_reason"] = excluded_reason
+            plan_payload = self._combination_plan_payload(
+                source=source,
+                reason=plan_reason,
+                levers=chosen_levers,
+                exclude=applied_excludes,
+                order=[dict(c.config) for c in explicit_order_cands],
+                declined=declined_parts,
+                search_space_size=search_space_size,
+                excluded_count=excluded_count,
+                excluded_reason=excluded_reason,
+                default_plan=default_plan,
+                plan_digest=plan_digest,
+            )
             self.store.append("combination_plan", plan_payload)
 
         return {
@@ -2328,6 +2378,37 @@ class EvalLoopController:
             "excluded_reason": excluded_reason,
             "plan_active": emit_plan,
         }
+
+    def _resolve_combination_plan(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        baseline: Measurement,
+        *,
+        existing_plan: dict[str, Any] | None,
+        has_checkpoint: bool,
+        combo_started: bool = False,
+        recorded_included_levers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve the active combination plan (agent or default) and emit combination_plan if needed."""
+        summary = self._compute_default_combination_summary(shortlists, baseline)
+        if existing_plan is not None:
+            return self._resolve_existing_combination_plan(
+                shortlists,
+                summary,
+                existing_plan=existing_plan,
+                combo_started=combo_started,
+            )
+        if combo_started:
+            return self._resolve_started_default_combination_plan(
+                shortlists,
+                summary,
+                recorded_included_levers=recorded_included_levers,
+            )
+        return self._resolve_fresh_combination_plan(
+            shortlists,
+            summary,
+            has_checkpoint=has_checkpoint,
+        )
 
     def _run_combination_loop(
         self,
@@ -2384,10 +2465,9 @@ class EvalLoopController:
                 "search_space_size": search_space_size,
             }
             if plan_active:
-                start_payload["excluded_tuples"] = excluded_count
-                if excluded_count is None:
-                    start_payload["search_space_excluded"] = None
-                    start_payload["excluded_tuples_reason"] = excluded_reason
+                start_payload.update(
+                    self._excluded_tuple_fields(excluded_count, excluded_reason)
+                )
             self.store.append("loop_start", start_payload)
 
         trials_used: int = ls["trials_used"]
@@ -2418,10 +2498,9 @@ class EvalLoopController:
             if all_excluded:
                 stop_payload["fallback_reason"] = "all combination tuples excluded"
             if plan_active:
-                stop_payload["excluded_tuples"] = excluded_count
-                if excluded_count is None:
-                    stop_payload["search_space_excluded"] = None
-                    stop_payload["excluded_tuples_reason"] = excluded_reason
+                stop_payload.update(
+                    self._excluded_tuple_fields(excluded_count, excluded_reason)
+                )
             self.store.append("loop_stop", stop_payload)
             return incumbent
 
@@ -2720,10 +2799,9 @@ class EvalLoopController:
             "incumbent_id": incumbent.source_id,
         }
         if plan_active:
-            final_stop_payload["excluded_tuples"] = excluded_count
-            if excluded_count is None:
-                final_stop_payload["search_space_excluded"] = None
-                final_stop_payload["excluded_tuples_reason"] = excluded_reason
+            final_stop_payload.update(
+                self._excluded_tuple_fields(excluded_count, excluded_reason)
+            )
         if exclusion_fallback_reason is not None:
             final_stop_payload["fallback_reason"] = exclusion_fallback_reason
         self.store.append("loop_stop", final_stop_payload)

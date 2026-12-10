@@ -1,0 +1,16 @@
+# Changelog
+
+## 0.1.1
+
+- Resumed combination searches replay the recorded `included_levers` lever set instead of recomputing default levers.
+- An all-excluded combination search stops early without walking the Cartesian product and records the fallback reason (and stops after `MAX_EXCLUSION_COUNT_STEPS` consecutive excluded candidates when the exact exclusion count is unknown).
+- Holdout history locking adds a Windows lock fallback using `msvcrt.locking` and exits with code 2 when no file lock is available.
+- Event log tail repair runs only after resumed declaration and holdout history path checks pass.
+- Every cost gate uses a shared relative cost tolerance (`1e-9`) instead of a fixed absolute allowance.
+- Resuming after a recorded `combination_plan` in the crash window before combination search starts records a declined `combination_plan` entry when new advice differs.
+- Event log scanning rejects JSON lines that are not objects or have no string `type`, exiting with code 2 and a clear message.
+- Split `_resolve_combination_plan` into path-specific helpers along with shared `_combination_plan_payload` and `_excluded_tuple_fields` helpers.
+
+## 0.1.0
+
+- First release.
