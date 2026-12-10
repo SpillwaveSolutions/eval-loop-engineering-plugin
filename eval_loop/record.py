@@ -13,8 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
-from . import advisor as _lock_mod
-from .advisor import DeclarationError, lock_kind
+from .filelock import locked_file
 from .rules import canonical_json
 
 SCHEMA_VERSION = "1.0"
@@ -65,6 +64,7 @@ class EventStore:
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.events_path = self.run_dir / "events.jsonl"
+        self.lock_path = self.run_dir / "events.jsonl.lock"
         self.events: list[dict[str, Any]] = []
         self._pending_truncate_offset: int | None = None
         self._pending_trailing_newline: bool = False
@@ -97,36 +97,10 @@ class EventStore:
 
     @contextlib.contextmanager
     def _locked_events_file(self) -> Iterator[BinaryIO]:
-        """Open events.jsonl in 'a+b' mode and hold an exclusive file lock."""
-        kind = lock_kind()
-        with self.events_path.open("a+b") as wf:
-            fd = wf.fileno()
-            if kind == "flock":
-                _lock_mod.fcntl.flock(fd, _lock_mod.fcntl.LOCK_EX)
-            else:
-                wf.seek(0)
-                try:
-                    _lock_mod.msvcrt.locking(fd, _lock_mod.msvcrt.LK_LOCK, 1)
-                except OSError as exc:
-                    raise DeclarationError(f"could not lock events.jsonl: {exc}") from exc
-            in_flight_exc = False
-            try:
+        """Hold an exclusive lock on the sidecar file and open events.jsonl in 'a+b' mode."""
+        with locked_file(self.lock_path, "event log"):
+            with self.events_path.open("a+b") as wf:
                 yield wf
-            except BaseException:
-                in_flight_exc = True
-                raise
-            finally:
-                if kind == "flock":
-                    _lock_mod.fcntl.flock(fd, _lock_mod.fcntl.LOCK_UN)
-                else:
-                    try:
-                        wf.seek(0)
-                        _lock_mod.msvcrt.locking(fd, _lock_mod.msvcrt.LK_UNLCK, 1)
-                    except OSError as exc:
-                        if not in_flight_exc:
-                            raise DeclarationError(
-                                f"could not unlock events.jsonl: {exc}"
-                            ) from exc
 
     def _repair_tail_locked(self, wf: BinaryIO) -> None:
         """Apply pending tail repair while holding the exclusive lock on wf."""
@@ -174,14 +148,14 @@ class EventStore:
 
     def append(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append a single versioned event and flush to disk."""
+        if event_type not in VALID_EVENT_TYPES:
+            raise ValueError(f"Unknown event type: {event_type!r}")
         if (
             self._pending_truncate_offset is not None or self._pending_trailing_newline
         ) and not self.events_path.exists():
             raise ValueError("events.jsonl changed since it was opened; reopen the run")
         with self._locked_events_file() as wf:
             self._repair_tail_locked(wf)
-            if event_type not in VALID_EVENT_TYPES:
-                raise ValueError(f"Unknown event type: {event_type!r}")
             event: dict[str, Any] = {
                 "schema_version": SCHEMA_VERSION,
                 "run_id": self.run_id,
@@ -195,8 +169,8 @@ class EventStore:
             wf.write((line + "\n").encode("utf-8"))
             wf.flush()
             os.fsync(wf.fileno())
-        self._next_seq += 1
-        self.events.append(event)
+            self._next_seq += 1
+            self.events.append(event)
         return event
 
 

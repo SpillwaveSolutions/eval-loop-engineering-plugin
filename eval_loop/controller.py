@@ -12,15 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import advisor as _lock_mod
 from .advisor import (
     Advisor,
     DeclarationError,
     ReplanScopeError,
-    lock_kind,
     validate_combination_replan,
     validate_lever_replan,
 )
+from .filelock import lock_kind, locked_file
 from .harness import HarnessAdapter, HarnessError, RepeatResult
 from .record import EventStore, sha256_canonical, sha256_text, utc_now_iso
 from .report import generate_report_files
@@ -575,7 +574,8 @@ class EvalLoopController:
         """Return (seen_by_other_run, seen_by_this_run) for holdout_digest."""
         seen_by_other = False
         seen_by_self = False
-        for line_no, line in enumerate(f, start=1):
+        for line_no, raw_line in enumerate(f, start=1):
+            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
             s = line.strip()
             if not s:
                 continue
@@ -620,73 +620,48 @@ class EvalLoopController:
             self.decl.holdout_dataset_path,
             run_dir=self.run_dir,
         )
-        kind = lock_kind()
+        kind = lock_kind("holdout history file")
 
         hpath.parent.mkdir(parents=True, exist_ok=True)
-        with hpath.open("a+", encoding="utf-8") as f:
+        with locked_file(hpath, "holdout history file") as f:
             fd = f.fileno()
-            if kind == "flock":
-                _lock_mod.fcntl.flock(fd, _lock_mod.fcntl.LOCK_EX)
-            else:
-                f.seek(0)
+            hist_stat = os.fstat(fd)
+            hist_id = (hist_stat.st_dev, hist_stat.st_ino)
+            for protected_name, protected_path in (
+                ("tuning_dataset", self.decl.tuning_dataset_path),
+                ("holdout_dataset", self.decl.holdout_dataset_path),
+                ("events.jsonl", self.store.events_path),
+            ):
                 try:
-                    _lock_mod.msvcrt.locking(fd, _lock_mod.msvcrt.LK_LOCK, 1)
-                except OSError as exc:
+                    p_stat = os.stat(protected_path)
+                except FileNotFoundError:
+                    continue
+                if (p_stat.st_dev, p_stat.st_ino) == hist_id:
                     raise DeclarationError(
-                        f"could not lock the holdout history file: {exc}"
-                    ) from exc
-            in_flight_exc = False
-            try:
-                hist_stat = os.fstat(fd)
-                hist_id = (hist_stat.st_dev, hist_stat.st_ino)
-                for protected_name, protected_path in (
-                    ("tuning_dataset", self.decl.tuning_dataset_path),
-                    ("holdout_dataset", self.decl.holdout_dataset_path),
-                    ("events.jsonl", self.store.events_path),
-                ):
-                    try:
-                        p_stat = os.stat(protected_path)
-                    except FileNotFoundError:
-                        continue
-                    if (p_stat.st_dev, p_stat.st_ino) == hist_id:
-                        raise DeclarationError(
-                            f"holdout history file is the same file as {protected_name}"
-                        )
-                f.seek(0)
-                seen_by_other, seen_by_self = self._scan_holdout_history_file(f, holdout_digest)
-                if not seen_by_self:
-                    entry = {
-                        "holdout_digest": holdout_digest,
-                        "run_id": self.store.run_id,
-                        "time": utc_now_iso(),
-                        "frozen_config_digest": frozen_config_digest,
-                    }
+                        f"holdout history file is the same file as {protected_name}"
+                    )
+            f.seek(0)
+            seen_by_other, seen_by_self = self._scan_holdout_history_file(f, holdout_digest)
+            if not seen_by_self:
+                entry = {
+                    "holdout_digest": holdout_digest,
+                    "run_id": self.store.run_id,
+                    "time": utc_now_iso(),
+                    "frozen_config_digest": frozen_config_digest,
+                }
+                f.seek(0, os.SEEK_END)
+                size = os.fstat(fd).st_size
+                if size > 0:
+                    f.seek(size - 1)
+                    last_byte = f.read(1)
                     f.seek(0, os.SEEK_END)
-                    size = os.fstat(fd).st_size
-                    if size > 0:
-                        f.buffer.seek(size - 1)
-                        last_byte = f.buffer.read(1)
-                        f.seek(0, os.SEEK_END)
-                        if last_byte != b"\n":
-                            f.write("\n")
-                    f.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
-                    f.flush()
-                    os.fsync(fd)
-            except BaseException:
-                in_flight_exc = True
-                raise
-            finally:
-                if kind == "flock":
-                    _lock_mod.fcntl.flock(fd, _lock_mod.fcntl.LOCK_UN)
-                else:
-                    try:
-                        f.seek(0)
-                        _lock_mod.msvcrt.locking(fd, _lock_mod.msvcrt.LK_UNLCK, 1)
-                    except OSError as exc:
-                        if not in_flight_exc:
-                            raise DeclarationError(
-                                f"could not unlock the holdout history file: {exc}"
-                            ) from exc
+                    if last_byte != b"\n":
+                        f.write(b"\n")
+                f.write(
+                    (json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+                )
+                f.flush()
+                os.fsync(fd)
         return seen_by_other, hpath, kind
 
     def _ensure_holdout_history_recorded(
@@ -1040,6 +1015,8 @@ class EvalLoopController:
                 ls["started"] = True
                 if isinstance(ev.get("included_levers"), list):
                     ls["included_levers"] = [str(x) for x in ev["included_levers"]]
+                if ev.get("exclusion_fallback_reason") is not None:
+                    ls["exclusion_fallback_reason"] = ev.get("exclusion_fallback_reason")
             elif et == "loop_stop":
                 state["completed_loops"].add(ev["loop_id"])
                 state["loop_stop_incumbent_ids"][ev["loop_id"]] = ev.get("incumbent_id")
@@ -1100,7 +1077,7 @@ class EvalLoopController:
         """Execute (or resume) the full evaluation loop and return the generated report dict."""
         if stop_at is not None and stop_at != "combination-plan":
             raise DeclarationError(f"Unsupported stop_at target: {stop_at!r}")
-        lock_kind()
+        lock_kind("holdout history file")
         state = self._reconstruct_state()
         self.store.repair_tail()
 
@@ -2452,31 +2429,6 @@ class EvalLoopController:
         plan_active: bool = resolved["plan_active"]
         baseline_key = canonical_json(self.decl.baseline_config)
 
-        if not ls.get("started"):
-            start_payload: dict[str, Any] = {
-                "loop_id": loop_id,
-                "loop_kind": "combination",
-                "strategy": "gain_sum_then_rank_sum",
-                "combination_min_influence_share": self.decl.combination_min_influence_share,
-                "max_influence": max_influence,
-                "lever_influences": [
-                    {
-                        "lever_name": d.lever_name,
-                        "influence": d.influence,
-                        "share": d.share,
-                        "included": d.included,
-                    }
-                    for d in influence_decisions
-                ],
-                "included_levers": lever_names,
-                "search_space_size": search_space_size,
-            }
-            if plan_active:
-                start_payload.update(
-                    self._excluded_tuple_fields(excluded_count, excluded_reason)
-                )
-            self.store.append("loop_start", start_payload)
-
         trials_used: int = ls["trials_used"]
         miss_streak: int = ls["miss_streak"]
         incumbent: Measurement = ls["incumbent"] or baseline
@@ -2489,27 +2441,6 @@ class EvalLoopController:
             and excluded_count is not None
             and excluded_count >= search_space_size
         )
-        if search_space_size == 0 or all_excluded:
-            stop_payload: dict[str, Any] = {
-                "loop_id": loop_id,
-                "loop_kind": "combination",
-                "strategy": "gain_sum_then_rank_sum",
-                "stop_reason": "nothing_to_search" if trials_used == 0 else "exhausted",
-                "trials_used": trials_used,
-                "evaluated_tuples": measured_count,
-                "search_space_size": search_space_size,
-                "coverage": None,
-                "miss_streak": miss_streak,
-                "incumbent_id": incumbent.source_id,
-            }
-            if all_excluded:
-                stop_payload["fallback_reason"] = "all combination tuples excluded"
-            if plan_active:
-                stop_payload.update(
-                    self._excluded_tuple_fields(excluded_count, excluded_reason)
-                )
-            self.store.append("loop_stop", stop_payload)
-            return incumbent
 
         exclusion_fallback_reason: str | None = ls.get("exclusion_fallback_reason")
         stop_reason = (
@@ -2531,7 +2462,7 @@ class EvalLoopController:
         buffer_limit = min(remaining_cap, remaining_total)
 
         queue_cands: list[CombinationCandidate] = []
-        if not already_stopped and buffer_limit > 0:
+        if not (search_space_size == 0 or all_excluded) and not already_stopped and buffer_limit > 0:
             if ls["queue_override"] is not None:
                 for item in ls["queue_override"]:
                     if not isinstance(item, dict):
@@ -2570,6 +2501,55 @@ class EvalLoopController:
                         f"stopped after {MAX_EXCLUSION_COUNT_STEPS} consecutive excluded candidates"
                     )
                     stop_reason = "exclusion_work_limit"
+
+        if not ls.get("started"):
+            start_payload: dict[str, Any] = {
+                "loop_id": loop_id,
+                "loop_kind": "combination",
+                "strategy": "gain_sum_then_rank_sum",
+                "combination_min_influence_share": self.decl.combination_min_influence_share,
+                "max_influence": max_influence,
+                "lever_influences": [
+                    {
+                        "lever_name": d.lever_name,
+                        "influence": d.influence,
+                        "share": d.share,
+                        "included": d.included,
+                    }
+                    for d in influence_decisions
+                ],
+                "included_levers": lever_names,
+                "search_space_size": search_space_size,
+            }
+            if plan_active:
+                start_payload.update(
+                    self._excluded_tuple_fields(excluded_count, excluded_reason)
+                )
+            if exclusion_fallback_reason is not None:
+                start_payload["exclusion_fallback_reason"] = exclusion_fallback_reason
+            self.store.append("loop_start", start_payload)
+
+        if search_space_size == 0 or all_excluded:
+            stop_payload: dict[str, Any] = {
+                "loop_id": loop_id,
+                "loop_kind": "combination",
+                "strategy": "gain_sum_then_rank_sum",
+                "stop_reason": "nothing_to_search" if trials_used == 0 else "exhausted",
+                "trials_used": trials_used,
+                "evaluated_tuples": measured_count,
+                "search_space_size": search_space_size,
+                "coverage": None,
+                "miss_streak": miss_streak,
+                "incumbent_id": incumbent.source_id,
+            }
+            if all_excluded:
+                stop_payload["fallback_reason"] = "all combination tuples excluded"
+            if plan_active:
+                stop_payload.update(
+                    self._excluded_tuple_fields(excluded_count, excluded_reason)
+                )
+            self.store.append("loop_stop", stop_payload)
+            return incumbent
 
         pending_pause = ls.get("pending_pause")
         if pending_pause is not None:

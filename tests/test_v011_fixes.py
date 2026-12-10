@@ -15,8 +15,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import eval_loop.advisor as advisor_mod
 import eval_loop.controller as controller_mod
+import eval_loop.filelock as filelock_mod
 from eval_loop.__main__ import main as cli_main
 from eval_loop.advisor import Advisor
 from eval_loop.controller import (
@@ -303,8 +303,8 @@ class TestItem3HistoryLockWithoutFcntl(unittest.TestCase):
             run_dir = tmp_path / "run_msvcrt"
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(advisor_mod, "fcntl", None),
-                    mock.patch.object(advisor_mod, "msvcrt", FakeMsvcrt, create=True),
+                    mock.patch.object(filelock_mod, "fcntl", None),
+                    mock.patch.object(filelock_mod, "msvcrt", FakeMsvcrt, create=True),
                 ):
                     EvalLoopController(decl, Advisor(mode="unavailable"), run_dir).run()
 
@@ -336,8 +336,8 @@ class TestItem3HistoryLockWithoutFcntl(unittest.TestCase):
             err_buf = io.StringIO()
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(advisor_mod, "fcntl", None),
-                    mock.patch.object(advisor_mod, "msvcrt", None, create=True),
+                    mock.patch.object(filelock_mod, "fcntl", None),
+                    mock.patch.object(filelock_mod, "msvcrt", None, create=True),
                     mock.patch(
                         "fixtures.oracle_harness.evaluate", wraps=oracle_harness.evaluate
                     ) as m_eval,
@@ -916,8 +916,8 @@ class TestReviewRound1(unittest.TestCase):
             err_buf = io.StringIO()
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(advisor_mod, "fcntl", None),
-                    mock.patch.object(advisor_mod, "msvcrt", FakeMsvcrt, create=True),
+                    mock.patch.object(filelock_mod, "fcntl", None),
+                    mock.patch.object(filelock_mod, "msvcrt", FakeMsvcrt, create=True),
                     contextlib.redirect_stderr(err_buf),
                 ):
                     rc = cli_main(
@@ -1128,8 +1128,8 @@ class TestReviewRound2(unittest.TestCase):
             err_buf = io.StringIO()
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(advisor_mod, "fcntl", None),
-                    mock.patch.object(advisor_mod, "msvcrt", FakeMsvcrt, create=True),
+                    mock.patch.object(filelock_mod, "fcntl", None),
+                    mock.patch.object(filelock_mod, "msvcrt", FakeMsvcrt, create=True),
                     contextlib.redirect_stderr(err_buf),
                 ):
                     rc = cli_main(
@@ -1147,8 +1147,8 @@ class TestReviewRound2(unittest.TestCase):
             )
             with oracle_harness.use_scenario(scenario):
                 with (
-                    mock.patch.object(advisor_mod, "fcntl", None),
-                    mock.patch.object(advisor_mod, "msvcrt", FakeMsvcrt, create=True),
+                    mock.patch.object(filelock_mod, "fcntl", None),
+                    mock.patch.object(filelock_mod, "msvcrt", FakeMsvcrt, create=True),
                 ):
                     with self.assertRaises(HoldoutIntegrityError):
                         EvalLoopController(
@@ -1308,7 +1308,8 @@ class TestReviewRound3(unittest.TestCase):
                 res = real_stat(path, *args, **kwargs)
                 if Path(path) == events_path and threading.get_ident() == main_tid:
                     stat_calls += 1
-                    # First os.stat is Path.exists(); second is the size check in repair_tail.
+                    # First os.stat is Path.exists() in repair_tail; the size check uses os.fstat,
+                    # and the second os.stat comes from events_path.exists() inside wrapped_fstat.
                     if stat_calls == 2:
                         trigger_a_after_check()
                 return res
@@ -1472,6 +1473,231 @@ class TestReviewRound3(unittest.TestCase):
             )
             self.assertEqual(resumed_stop["stop_reason"], "cost_ceiling")
             self.assertEqual(resumed_stop.get("fallback_reason"), full_stop["fallback_reason"])
+
+
+class TestReviewRound4(unittest.TestCase):
+    """Review round 4 regression tests."""
+
+    def _valid_declaration_event(self) -> dict:
+        return {
+            "schema_version": "1.0",
+            "run_id": "r-review-4",
+            "seq": 1,
+            "type": "declaration",
+            "time": "2026-01-01T00:00:00.000000Z",
+            "experiment_id": "review-round-4",
+        }
+
+    def test_event_store_msvcrt_locks_sidecar_not_events_file(self) -> None:
+        calls: list[tuple[tuple[int, int], int, int]] = []
+
+        class FakeMsvcrt:
+            LK_LOCK = 1
+            LK_UNLCK = 0
+
+            @staticmethod
+            def locking(fd: int, mode: int, nbytes: int) -> None:
+                st = os.fstat(fd)
+                calls.append(((st.st_dev, st.st_ino), mode, nbytes))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_sidecar"
+            run_dir.mkdir()
+            events_path = run_dir / "events.jsonl"
+            decl_bytes = (
+                json.dumps(self._valid_declaration_event(), sort_keys=True, ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+            events_path.write_bytes(decl_bytes)
+            events_stat = os.stat(events_path)
+            events_id = (events_stat.st_dev, events_stat.st_ino)
+
+            store = EventStore(run_dir)
+            with (
+                mock.patch.object(filelock_mod, "fcntl", None),
+                mock.patch.object(filelock_mod, "msvcrt", FakeMsvcrt, create=True),
+            ):
+                store.append("report", {"decision": "retain_baseline"})
+
+            lock_path = run_dir / "events.jsonl.lock"
+            self.assertTrue(lock_path.exists())
+            lock_stat = os.stat(lock_path)
+            lock_id = (lock_stat.st_dev, lock_stat.st_ino)
+            self.assertNotEqual(lock_id, events_id)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], (lock_id, FakeMsvcrt.LK_LOCK, 1))
+            self.assertEqual(calls[1], (lock_id, FakeMsvcrt.LK_UNLCK, 1))
+            self.assertEqual(len(read_events(events_path)), 2)
+
+    def test_append_invalid_event_type_leaves_pending_repair_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_invalid_type"
+            run_dir.mkdir()
+            events_path = run_dir / "events.jsonl"
+            decl_bytes = (
+                json.dumps(self._valid_declaration_event(), sort_keys=True, ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+            original_bytes = decl_bytes + b'{"seq": 2, "type": "partial'
+            events_path.write_bytes(original_bytes)
+
+            store = EventStore(run_dir)
+            with self.assertRaisesRegex(ValueError, "Unknown event type"):
+                store.append("not_a_valid_type", {"foo": "bar"})
+
+            self.assertEqual(events_path.read_bytes(), original_bytes)
+            self.assertEqual(store._next_seq, 2)
+            self.assertEqual(len(store.events), 1)
+            self.assertFalse((run_dir / "events.jsonl.lock").exists())
+
+    def test_append_flush_oserror_releases_lock_no_write_after_unlock_and_keeps_seq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_flush_fail"
+            run_dir.mkdir()
+            events_path = run_dir / "events.jsonl"
+            decl_bytes = (
+                json.dumps(self._valid_declaration_event(), sort_keys=True, ensure_ascii=False)
+                + "\n"
+            ).encode("utf-8")
+            events_path.write_bytes(decl_bytes)
+
+            store = EventStore(run_dir)
+            unlocked = False
+            bytes_at_unlock: bytes | None = None
+
+            class FakeFcntl:
+                LOCK_EX = 2
+                LOCK_UN = 8
+
+                @staticmethod
+                def flock(fd: int, op: int) -> None:
+                    nonlocal unlocked, bytes_at_unlock
+                    if op == FakeFcntl.LOCK_UN:
+                        unlocked = True
+                        bytes_at_unlock = events_path.read_bytes()
+
+            class FailingFlushProxy:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def flush(self) -> None:
+                    raise OSError("simulated flush failure")
+
+                def __getattr__(self, name: str):
+                    return getattr(self._inner, name)
+
+                def __enter__(self):
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return self._inner.__exit__(exc_type, exc, tb)
+
+            real_path_open = Path.open
+
+            def patched_open(path_self: Path, *args, **kwargs):
+                f = real_path_open(path_self, *args, **kwargs)
+                if path_self == events_path and args and "a" in str(args[0]):
+                    return FailingFlushProxy(f)
+                return f
+
+            with (
+                mock.patch.object(filelock_mod, "fcntl", FakeFcntl),
+                mock.patch.object(Path, "open", patched_open),
+            ):
+                with self.assertRaisesRegex(OSError, "simulated flush failure"):
+                    store.append("report", {"decision": "retain_baseline"})
+
+            self.assertTrue(unlocked)
+            final_bytes = events_path.read_bytes()
+            self.assertEqual(final_bytes, bytes_at_unlock)
+            self.assertTrue(final_bytes.endswith(b"\n"))
+            for raw_line in final_bytes.decode("utf-8").splitlines():
+                json.loads(raw_line)
+            self.assertEqual(store._next_seq, 2)
+            self.assertEqual(len(store.events), 1)
+
+    def test_resume_without_replan_keeps_exclusion_fallback_reason(self) -> None:
+        scenario = _two_lever_scenario()
+        # Each tuning evaluation has 3 seeds * 1.0 = 3.0.
+        # Baseline (3.0) + 4 lever trials (12.0) + 2 combination trials (6.0) = 21.0.
+        # With reserved_validation = 6.0, cost_ceiling = 27.0 funds 2 combination trials
+        # and exhausts budget right after trial 2, with no pause/replan (miss_threshold=10).
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            decl_dict = _base_decl(
+                tmp_path,
+                combination_cap=10,
+                miss_threshold=10,
+                cost_ceiling=27.0,
+            )
+            decl_dict["harness"]["cost_bound_per_eval"] = 3.0
+            decl = load_declaration(decl_dict)
+            advisor = Advisor(
+                mode="recorded",
+                advice_data={
+                    "combination_plan": {
+                        "reason": "Hit work limit after three allowed candidates without replan",
+                        "levers": ["A", "B"],
+                        "exclude": [
+                            {"A": "A1", "B": "B0"},
+                            {"A": "A2", "B": "B2"},
+                            {"A": "A0", "B": "B1"},
+                        ],
+                    }
+                },
+            )
+            run_dir_full = tmp_path / "run_full"
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(
+                        controller_mod, "count_excluded_combination_tuples", return_value=None
+                    ),
+                    mock.patch.object(controller_mod, "MAX_EXCLUSION_COUNT_STEPS", 3),
+                ):
+                    EvalLoopController(decl, advisor, run_dir_full).run()
+
+            full_events = read_events(run_dir_full / "events.jsonl")
+            self.assertFalse(any(e["type"] == "replan" for e in full_events))
+            full_stop = next(
+                e
+                for e in full_events
+                if e["type"] == "loop_stop" and e["loop_id"] == "combination"
+            )
+            self.assertEqual(full_stop["stop_reason"], "cost_ceiling")
+            self.assertTrue(full_stop.get("fallback_reason"))
+
+            last_combo_result_idx = max(
+                i
+                for i, e in enumerate(full_events)
+                if e["type"] == "result" and e.get("loop_id") == "combination"
+            )
+            run_dir_resumed = tmp_path / "run_resumed"
+            run_dir_resumed.mkdir()
+            (run_dir_resumed / "events.jsonl").write_text(
+                "\n".join(
+                    json.dumps(e, sort_keys=True) for e in full_events[: last_combo_result_idx + 1]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(
+                        controller_mod, "count_excluded_combination_tuples", return_value=None
+                    ),
+                    mock.patch.object(controller_mod, "MAX_EXCLUSION_COUNT_STEPS", 3),
+                ):
+                    EvalLoopController(decl, advisor, run_dir_resumed).run()
+
+            resumed_events = read_events(run_dir_resumed / "events.jsonl")
+            resumed_stop = next(
+                e
+                for e in resumed_events
+                if e["type"] == "loop_stop" and e["loop_id"] == "combination"
+            )
+            self.assertEqual(resumed_stop["stop_reason"], full_stop["stop_reason"])
+            self.assertEqual(resumed_stop.get("fallback_reason"), full_stop.get("fallback_reason"))
 
 
 if __name__ == "__main__":
