@@ -65,11 +65,15 @@ class EventStore:
         self.events: list[dict[str, Any]] = []
         self._pending_truncate_offset: int | None = None
         self._pending_trailing_newline: bool = False
+        self._pending_repair_size: int | None = None
 
         if self.events_path.exists():
+            scanned_size = os.stat(self.events_path).st_size
             events, truncate_offset, needs_trailing_newline = _scan_events_file(self.events_path)
             self._pending_truncate_offset = truncate_offset
             self._pending_trailing_newline = needs_trailing_newline
+            if truncate_offset is not None or needs_trailing_newline:
+                self._pending_repair_size = scanned_size
             self.events = events
             if self.events:
                 self.run_id = str(self.events[0]["run_id"])
@@ -83,10 +87,18 @@ class EventStore:
 
     def repair_tail(self) -> None:
         """Apply any pending tail truncation or trailing newline repair."""
+        if self._pending_truncate_offset is None and not self._pending_trailing_newline:
+            return
         if not self.events_path.exists():
+            if self._pending_repair_size is not None:
+                raise ValueError("events.jsonl changed since it was opened; reopen the run")
             self._pending_truncate_offset = None
             self._pending_trailing_newline = False
+            self._pending_repair_size = None
             return
+        current_size = os.stat(self.events_path).st_size
+        if self._pending_repair_size is not None and current_size != self._pending_repair_size:
+            raise ValueError("events.jsonl changed since it was opened; reopen the run")
         if self._pending_truncate_offset is not None:
             with self.events_path.open("r+b") as wf:
                 wf.truncate(self._pending_truncate_offset)
@@ -94,12 +106,14 @@ class EventStore:
                 os.fsync(wf.fileno())
             self._pending_truncate_offset = None
             self._pending_trailing_newline = False
+            self._pending_repair_size = None
         elif self._pending_trailing_newline:
             with self.events_path.open("ab") as wf:
                 wf.write(b"\n")
                 wf.flush()
                 os.fsync(wf.fileno())
             self._pending_trailing_newline = False
+            self._pending_repair_size = None
 
     def append(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append a single versioned event and flush to disk."""

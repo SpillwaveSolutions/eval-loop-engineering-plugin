@@ -152,8 +152,20 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
         )
     for lid, stop in loop_stops.items():
         reason = stop.get("stop_reason", "")
-        if reason.startswith("skipped_") or reason in ("max_total_trials", "cost_ceiling"):
-            limitations.append(f"Loop {lid} stopped early or was skipped ({reason}).")
+        fallback = stop.get("fallback_reason")
+        if reason.startswith("skipped_") or reason in (
+            "max_total_trials",
+            "cost_ceiling",
+            "exclusion_work_limit",
+        ):
+            if fallback:
+                limitations.append(
+                    f"Loop {lid} stopped early or was skipped ({reason}): {fallback}."
+                )
+            else:
+                limitations.append(f"Loop {lid} stopped early or was skipped ({reason}).")
+        elif fallback:
+            limitations.append(f"Loop {lid} fallback ({reason}): {fallback}.")
     if any(p.get("council_mode") == "unavailable" for p in plans):
         limitations.append(
             "Tech Council advice was unavailable for one or more planning steps; local plan was used."

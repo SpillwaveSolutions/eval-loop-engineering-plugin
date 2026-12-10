@@ -16,8 +16,14 @@ from unittest import mock
 import eval_loop.controller as controller_mod
 from eval_loop.__main__ import main as cli_main
 from eval_loop.advisor import Advisor
-from eval_loop.controller import EvalLoopController, Measurement, load_declaration
+from eval_loop.controller import (
+    EvalLoopController,
+    HoldoutIntegrityError,
+    Measurement,
+    load_declaration,
+)
 from eval_loop.record import EventStore, read_events
+from eval_loop.report import generate_report_files
 from eval_loop.rules import (
     ShortlistEntry,
     iter_planned_combination_tuples,
@@ -327,6 +333,9 @@ class TestItem3HistoryLockWithoutFcntl(unittest.TestCase):
                 with (
                     mock.patch.object(controller_mod, "fcntl", None),
                     mock.patch.object(controller_mod, "msvcrt", None, create=True),
+                    mock.patch(
+                        "fixtures.oracle_harness.evaluate", wraps=oracle_harness.evaluate
+                    ) as m_eval,
                     contextlib.redirect_stderr(err_buf),
                 ):
                     rc = cli_main(
@@ -336,6 +345,7 @@ class TestItem3HistoryLockWithoutFcntl(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("no file lock available for the holdout history file", err_buf.getvalue())
             self.assertFalse(hist_path.exists())
+            self.assertEqual(m_eval.call_count, 0)
 
 
 class TestItem4TailRepairOrder(unittest.TestCase):
@@ -909,6 +919,269 @@ class TestReviewRound1(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("could not lock the holdout history file:", err_buf.getvalue())
             self.assertEqual(hist_path.read_bytes(), initial_bytes)
+
+
+class TestReviewRound2(unittest.TestCase):
+    """Review round 2 regression tests."""
+
+    def _valid_declaration_event(self) -> dict:
+        return {
+            "schema_version": "1.0",
+            "run_id": "r-review-2",
+            "seq": 1,
+            "type": "declaration",
+            "time": "2026-01-01T00:00:00.000000Z",
+            "experiment_id": "review-round-2",
+        }
+
+    def test_stale_tail_repair_partial_line_refuses_and_preserves_concurrent_append(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_stale_partial"
+            run_dir.mkdir()
+            events_path = run_dir / "events.jsonl"
+            raw = (
+                json.dumps(self._valid_declaration_event(), sort_keys=True)
+                + '\n{"seq": 2, "type": "base'
+            ).encode("utf-8")
+            events_path.write_bytes(raw)
+
+            store_a = EventStore(run_dir)
+            store_b = EventStore(run_dir)
+
+            store_a.append("report", {"decision": "retain_baseline", "reason": "from_a"})
+
+            with self.assertRaisesRegex(
+                ValueError, "events.jsonl changed since it was opened; reopen the run"
+            ):
+                store_b.append("report", {"decision": "retain_baseline", "reason": "from_b"})
+
+            # Pending state must remain intact after a refused repair.
+            with self.assertRaisesRegex(
+                ValueError, "events.jsonl changed since it was opened; reopen the run"
+            ):
+                store_b.repair_tail()
+
+            raw_lines = events_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(raw_lines), 2)
+            parsed = [json.loads(line) for line in raw_lines]
+            self.assertEqual(parsed[0]["type"], "declaration")
+            self.assertEqual(parsed[1]["type"], "report")
+            self.assertEqual(parsed[1]["reason"], "from_a")
+
+    def test_stale_tail_repair_missing_newline_refuses_and_preserves_concurrent_append(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run_stale_no_nl"
+            run_dir.mkdir()
+            events_path = run_dir / "events.jsonl"
+            events_path.write_bytes(
+                json.dumps(self._valid_declaration_event(), sort_keys=True).encode("utf-8")
+            )
+
+            store_a = EventStore(run_dir)
+            store_b = EventStore(run_dir)
+
+            store_a.append("report", {"decision": "retain_baseline", "reason": "from_a"})
+            bytes_after_a = events_path.read_bytes()
+
+            with self.assertRaisesRegex(
+                ValueError, "events.jsonl changed since it was opened; reopen the run"
+            ):
+                store_b.append("report", {"decision": "retain_baseline", "reason": "from_b"})
+
+            # Pending state must remain intact and no bytes written.
+            self.assertEqual(events_path.read_bytes(), bytes_after_a)
+            with self.assertRaisesRegex(
+                ValueError, "events.jsonl changed since it was opened; reopen the run"
+            ):
+                store_b.repair_tail()
+
+            raw_lines = events_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(raw_lines), 2)
+            parsed = [json.loads(line) for line in raw_lines]
+            self.assertEqual(parsed[0]["type"], "declaration")
+            self.assertEqual(parsed[1]["type"], "report")
+            self.assertEqual(parsed[1]["reason"], "from_a")
+
+    def test_exclusion_work_limit_survives_resume_after_replan(self) -> None:
+        scenario = _two_lever_scenario()
+        # Make (A1, B1) miss vs incumbent (A1, B0 at 110.0) so combination loop pauses after trial 1.
+        scenario["table"]['{"A":"A1","B":"B1"}'] = {"primary": 100.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            decl_dict = _base_decl(
+                tmp_path,
+                combination_cap=10,
+                miss_threshold=1,
+            )
+            decl = load_declaration(decl_dict)
+            # In default order:
+            # 1. (A1, B1) allowed
+            # 2. (A1, B2) allowed
+            # 3. (A2, B1) excluded (1)
+            # 4. (A1, B0) excluded (2)
+            # 5. (A2, B2) excluded (3) -> hits MAX_EXCLUSION_COUNT_STEPS=3
+            advisor = Advisor(
+                mode="recorded",
+                advice_data={
+                    "combination_plan": {
+                        "reason": "Hit work limit after two allowed candidates",
+                        "levers": ["A", "B"],
+                        "exclude": [
+                            {"A": "A2", "B": "B1"},
+                            {"A": "A1", "B": "B0"},
+                            {"A": "A2", "B": "B2"},
+                        ],
+                    }
+                },
+            )
+            run_dir_full = tmp_path / "run_full"
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(
+                        controller_mod, "count_excluded_combination_tuples", return_value=None
+                    ),
+                    mock.patch.object(controller_mod, "MAX_EXCLUSION_COUNT_STEPS", 3),
+                ):
+                    EvalLoopController(decl, advisor, run_dir_full).run()
+
+            full_events = read_events(run_dir_full / "events.jsonl")
+            full_replan_idx = next(
+                i
+                for i, e in enumerate(full_events)
+                if e["type"] == "replan" and e["affected_loop"] == "combination"
+            )
+            full_stop = next(
+                e
+                for e in full_events
+                if e["type"] == "loop_stop" and e["loop_id"] == "combination"
+            )
+            self.assertEqual(full_stop["stop_reason"], "exclusion_work_limit")
+            self.assertTrue(full_stop.get("fallback_reason"))
+
+            # Resume from immediately after the combination replan event.
+            run_dir_resumed = tmp_path / "run_resumed"
+            run_dir_resumed.mkdir()
+            (run_dir_resumed / "events.jsonl").write_text(
+                "\n".join(
+                    json.dumps(e, sort_keys=True) for e in full_events[: full_replan_idx + 1]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(
+                        controller_mod, "count_excluded_combination_tuples", return_value=None
+                    ),
+                    mock.patch.object(controller_mod, "MAX_EXCLUSION_COUNT_STEPS", 3),
+                ):
+                    EvalLoopController(decl, advisor, run_dir_resumed).run()
+
+            resumed_events = read_events(run_dir_resumed / "events.jsonl")
+            resumed_stop = next(
+                e
+                for e in resumed_events
+                if e["type"] == "loop_stop" and e["loop_id"] == "combination"
+            )
+            self.assertEqual(resumed_stop["stop_reason"], "exclusion_work_limit")
+            self.assertEqual(resumed_stop.get("fallback_reason"), full_stop["fallback_reason"])
+
+    def test_msvcrt_unlock_oserror_exits_2_without_traceback_and_keeps_in_flight_exc(self) -> None:
+        scenario = _two_lever_scenario()
+
+        class FakeMsvcrt:
+            LK_LOCK = 1
+            LK_UNLCK = 0
+
+            @staticmethod
+            def locking(fd: int, mode: int, nbytes: int) -> None:
+                if mode == FakeMsvcrt.LK_UNLCK:
+                    raise OSError("unlock failed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hist_path = tmp_path / "holdout-history.jsonl"
+            exp_path = tmp_path / "exp.json"
+            exp_path.write_text(
+                json.dumps(_base_decl(tmp_path, holdout_history_path=str(hist_path))),
+                encoding="utf-8",
+            )
+            run_dir = tmp_path / "run_msvcrt_unlock_err"
+            err_buf = io.StringIO()
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(controller_mod, "fcntl", None),
+                    mock.patch.object(controller_mod, "msvcrt", FakeMsvcrt, create=True),
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    rc = cli_main(
+                        ["run", "--experiment", str(exp_path), "--run-dir", str(run_dir)]
+                    )
+
+            self.assertEqual(rc, 2)
+            self.assertIn("could not unlock the holdout history file: unlock failed", err_buf.getvalue())
+            self.assertNotIn("Traceback", err_buf.getvalue())
+
+            # When another exception is already in flight, unlock OSError must not replace it.
+            corrupt_hist = tmp_path / "corrupt-history.jsonl"
+            corrupt_hist.write_text("{not json\n", encoding="utf-8")
+            decl_corrupt = load_declaration(
+                _base_decl(tmp_path, holdout_history_path=str(corrupt_hist))
+            )
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(controller_mod, "fcntl", None),
+                    mock.patch.object(controller_mod, "msvcrt", FakeMsvcrt, create=True),
+                ):
+                    with self.assertRaises(HoldoutIntegrityError):
+                        EvalLoopController(
+                            decl_corrupt,
+                            Advisor(mode="unavailable"),
+                            tmp_path / "run_msvcrt_unlock_inflight",
+                        ).run()
+
+    def test_report_includes_exclusion_work_limit_and_fallback_reason(self) -> None:
+        scenario = _two_lever_scenario()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            decl = load_declaration(_base_decl(tmp_path, combination_cap=10))
+            advisor = Advisor(
+                mode="recorded",
+                advice_data={
+                    "combination_plan": {
+                        "reason": "Exclude most tuples so walk hits limit after one allowed tuple",
+                        "levers": ["A", "B"],
+                        "exclude": [
+                            {"A": "A1"},
+                            {"A": "A2", "B": "B2"},
+                            {"A": "A0", "B": "B1"},
+                        ],
+                    }
+                },
+            )
+            run_dir = tmp_path / "run_report_work_limit"
+            with oracle_harness.use_scenario(scenario):
+                with (
+                    mock.patch.object(
+                        controller_mod, "count_excluded_combination_tuples", return_value=None
+                    ),
+                    mock.patch.object(controller_mod, "MAX_EXCLUSION_COUNT_STEPS", 3),
+                ):
+                    EvalLoopController(decl, advisor, run_dir).run()
+
+            events = read_events(run_dir / "events.jsonl")
+            combo_stop = next(
+                e for e in events if e["type"] == "loop_stop" and e["loop_id"] == "combination"
+            )
+            fallback_reason = combo_stop["fallback_reason"]
+            report = generate_report_files(run_dir)
+            limitations_text = "\n".join(report["limitations"])
+            self.assertIn("exclusion_work_limit", limitations_text)
+            self.assertIn(fallback_reason, limitations_text)
+            md_text = (run_dir / "report.md").read_text(encoding="utf-8")
+            self.assertIn(fallback_reason, md_text)
 
 
 if __name__ == "__main__":

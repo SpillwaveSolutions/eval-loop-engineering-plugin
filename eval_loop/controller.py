@@ -648,6 +648,7 @@ class EvalLoopController:
                     raise DeclarationError(
                         f"could not lock the holdout history file: {exc}"
                     ) from exc
+            in_flight_exc = False
             try:
                 hist_stat = os.fstat(fd)
                 hist_id = (hist_stat.st_dev, hist_stat.st_ino)
@@ -684,12 +685,21 @@ class EvalLoopController:
                     f.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
                     f.flush()
                     os.fsync(fd)
+            except BaseException:
+                in_flight_exc = True
+                raise
             finally:
                 if lock_kind == "flock":
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 else:
-                    f.seek(0)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    try:
+                        f.seek(0)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError as exc:
+                        if not in_flight_exc:
+                            raise DeclarationError(
+                                f"could not unlock the holdout history file: {exc}"
+                            ) from exc
         return seen_by_other, hpath, lock_kind
 
     def _ensure_holdout_history_recorded(
@@ -954,6 +964,7 @@ class EvalLoopController:
                 lid = ev["affected_loop"]
                 ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
                 ls["queue_override"] = ev.get("candidates")
+                ls["exclusion_fallback_reason"] = ev.get("exclusion_fallback_reason")
                 ls["miss_streak"] = 0
                 ls["pending_pause"] = None
             elif et == "pause":
@@ -1091,6 +1102,7 @@ class EvalLoopController:
             "pause_index": 0,
             "pending_pause": None,
             "queue_override": None,
+            "exclusion_fallback_reason": None,
             "measured_count": 0,
             "started": False,
             "has_reservation": False,
@@ -1101,6 +1113,8 @@ class EvalLoopController:
         """Execute (or resume) the full evaluation loop and return the generated report dict."""
         if stop_at is not None and stop_at != "combination-plan":
             raise DeclarationError(f"Unsupported stop_at target: {stop_at!r}")
+        if fcntl is None and msvcrt is None:
+            raise DeclarationError("no file lock available for the holdout history file")
         state = self._reconstruct_state()
         self.store.repair_tail()
 
@@ -2529,6 +2543,9 @@ class EvalLoopController:
         exclusion_fallback_reason: str | None = None
         if not already_stopped and buffer_limit > 0:
             if ls["queue_override"] is not None:
+                exclusion_fallback_reason = ls.get("exclusion_fallback_reason")
+                if exclusion_fallback_reason is not None:
+                    stop_reason = "exclusion_work_limit"
                 for item in ls["queue_override"]:
                     if not isinstance(item, dict):
                         continue
@@ -2580,6 +2597,7 @@ class EvalLoopController:
                 baseline_key=baseline_key,
                 trials_used=trials_used,
                 exclude_patterns=applied_excludes,
+                exclusion_fallback_reason=exclusion_fallback_reason,
                 emit_pause=False,
             )
             miss_streak = 0
@@ -2601,6 +2619,7 @@ class EvalLoopController:
                 baseline_key=baseline_key,
                 trials_used=trials_used,
                 exclude_patterns=applied_excludes,
+                exclusion_fallback_reason=exclusion_fallback_reason,
                 emit_pause=True,
             )
             miss_streak = 0
@@ -2779,6 +2798,7 @@ class EvalLoopController:
                     baseline_key=baseline_key,
                     trials_used=trials_used,
                     exclude_patterns=applied_excludes,
+                    exclusion_fallback_reason=exclusion_fallback_reason,
                     emit_pause=True,
                 )
                 miss_streak = 0
@@ -2831,6 +2851,7 @@ class EvalLoopController:
         baseline_key: str,
         trials_used: int,
         exclude_patterns: list[dict[str, Any]] | None = None,
+        exclusion_fallback_reason: str | None = None,
         emit_pause: bool = True,
     ) -> list[CombinationCandidate]:
         loop_id = "combination"
@@ -2894,22 +2915,22 @@ class EvalLoopController:
             )
         parent_rev = self._plan_revision
         self._plan_revision += 1
-        self.store.append(
-            "replan",
-            {
-                "revision": self._plan_revision,
-                "parent_revision": parent_rev,
-                "affected_loop": loop_id,
-                "pause_index": pause_index,
-                "candidates": [c.config for c in new_cands],
-                "council_mode": adv.council_mode,
-                "critiques": adv.critiques,
-                "consolidation": adv.consolidation,
-                "adopted": adopted,
-                "declined": declined,
-                "unavailable_reason": adv.unavailable_reason,
-            },
-        )
+        replan_payload: dict[str, Any] = {
+            "revision": self._plan_revision,
+            "parent_revision": parent_rev,
+            "affected_loop": loop_id,
+            "pause_index": pause_index,
+            "candidates": [c.config for c in new_cands],
+            "council_mode": adv.council_mode,
+            "critiques": adv.critiques,
+            "consolidation": adv.consolidation,
+            "adopted": adopted,
+            "declined": declined,
+            "unavailable_reason": adv.unavailable_reason,
+        }
+        if exclusion_fallback_reason is not None:
+            replan_payload["exclusion_fallback_reason"] = exclusion_fallback_reason
+        self.store.append("replan", replan_payload)
         return new_cands
 
     def _run_holdout_validation(

@@ -578,7 +578,7 @@ class TestFinalFixes(unittest.TestCase):
         )
         self.assertEqual(included_exact, ["A", "B"])
 
-    def test_f9_corrupt_history_fails_closed_and_missing_fcntl_records_lock_none(self) -> None:
+    def test_f9_corrupt_history_fails_closed_and_missing_lock_modules_fail_closed(self) -> None:
         scenario = _two_lever_scenario()
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
