@@ -103,6 +103,7 @@ class EventStore:
 
     def append(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append a single versioned event and flush to disk."""
+        self.repair_tail()
         if event_type not in VALID_EVENT_TYPES:
             raise ValueError(f"Unknown event type: {event_type!r}")
         event: dict[str, Any] = {
@@ -168,9 +169,6 @@ def _scan_events_file(
                     f"Invalid JSON on line {line_no} of {events_path}: {exc}"
                 ) from exc
             if not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or not obj["type"]:
-                if not has_newline:
-                    truncate_offset = offset
-                    break
                 raise ValueError(f"events.jsonl line {line_no}: event has no type")
             events.append(obj)
     needs_trailing_newline = (

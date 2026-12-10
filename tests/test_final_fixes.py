@@ -346,7 +346,7 @@ class TestFinalFixes(unittest.TestCase):
             self.assertTrue(repaired_bytes.endswith(b"\n"))
             self.assertEqual(len(repaired_bytes.splitlines()), 1)
 
-            # Part 3: EventStore.repair_tail() adds a missing trailing newline after a complete object.
+            # Part 3: EventStore.append() adds a missing trailing newline after a complete object.
             no_nl_dir = tmp_path / "no_nl_run"
             no_nl_dir.mkdir()
             no_nl_path = no_nl_dir / "events.jsonl"
@@ -359,9 +359,8 @@ class TestFinalFixes(unittest.TestCase):
 
             store2 = EventStore(no_nl_dir)
             self.assertEqual(no_nl_path.read_bytes(), no_nl_bytes)
-            store2.repair_tail()
-            self.assertTrue(no_nl_path.read_bytes().endswith(b"\n"))
             store2.append("report", {"decision": "retain_baseline", "reason": "test"})
+            self.assertTrue(no_nl_path.read_bytes().endswith(b"\n"))
             all_events = read_events(no_nl_path)
             self.assertEqual(len(all_events), 2)
             self.assertEqual(all_events[1]["seq"], 2)

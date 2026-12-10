@@ -662,7 +662,7 @@ def count_excluded_combination_tuples(
 
 def within_cost_limit(value: float, limit: float) -> bool:
     """Return True if value is within limit allowing a 1e-9 relative tolerance."""
-    return value <= limit + abs(limit) * 1e-9
+    return math.isfinite(value) and math.isfinite(limit) and (value - limit) <= abs(limit) * 1e-9
 
 
 def iter_planned_combination_tuples(

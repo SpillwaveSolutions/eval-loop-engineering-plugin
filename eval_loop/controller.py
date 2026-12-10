@@ -56,8 +56,6 @@ from .rules import (
     within_cost_limit,
 )
 
-_within = within_cost_limit
-
 CONTROLLER_VERSION = "1.0.0"
 
 _DECLARATION_DIGEST_KEYS = (
@@ -644,7 +642,12 @@ class EvalLoopController:
                 fcntl.flock(fd, fcntl.LOCK_EX)
             else:
                 f.seek(0)
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                except OSError as exc:
+                    raise DeclarationError(
+                        f"could not lock the holdout history file: {exc}"
+                    ) from exc
             try:
                 hist_stat = os.fstat(fd)
                 hist_id = (hist_stat.st_dev, hist_stat.st_ino)
@@ -704,7 +707,7 @@ class EvalLoopController:
         assert self.eval_cost_bound is not None
         reserved_validation = 2.0 * self.eval_cost_bound
         needed = self._total_cost_spent + self.eval_cost_bound + reserved_validation
-        return _within(needed, self.decl.cost_ceiling)
+        return within_cost_limit(needed, self.decl.cost_ceiling)
 
     def _can_fund_validation(self, identical_configs: bool) -> bool:
         if self.decl.cost_ceiling is None:
@@ -712,7 +715,7 @@ class EvalLoopController:
         assert self.eval_cost_bound is not None
         evals_needed = 1.0 if identical_configs else 2.0
         needed = self._total_cost_spent + evals_needed * self.eval_cost_bound
-        return _within(needed, self.decl.cost_ceiling)
+        return within_cost_limit(needed, self.decl.cost_ceiling)
 
     def _measure_config(
         self,
@@ -763,7 +766,7 @@ class EvalLoopController:
             accumulated_cost += res.cost
             if (
                 self.eval_cost_bound is not None
-                and not _within(accumulated_cost, self.eval_cost_bound)
+                and not within_cost_limit(accumulated_cost, self.eval_cost_bound)
             ):
                 raise HarnessError(
                     f"Evaluation cost ({accumulated_cost}) exceeds declared "
@@ -1173,7 +1176,9 @@ class EvalLoopController:
         if baseline is None:
             if self.decl.cost_ceiling is not None:
                 assert self.eval_cost_bound is not None
-                if not _within(self._total_cost_spent + self.eval_cost_bound, self.decl.cost_ceiling):
+                if not within_cost_limit(
+                    self._total_cost_spent + self.eval_cost_bound, self.decl.cost_ceiling
+                ):
                     if state["report"] is None:
                         self.store.append(
                             "report",
@@ -2560,8 +2565,7 @@ class EvalLoopController:
                     exclusion_fallback_reason = (
                         f"stopped after {MAX_EXCLUSION_COUNT_STEPS} consecutive excluded candidates"
                     )
-                    if not queue_cands and trials_used == 0:
-                        stop_reason = "nothing_to_search"
+                    stop_reason = "exclusion_work_limit"
 
         pending_pause = ls.get("pending_pause")
         if pending_pause is not None:
@@ -2753,7 +2757,11 @@ class EvalLoopController:
                 stop_reason = "max_total_trials"
                 break
             if not queue_cands:
-                stop_reason = "exhausted"
+                stop_reason = (
+                    "exclusion_work_limit"
+                    if exclusion_fallback_reason is not None
+                    else "exhausted"
+                )
                 break
             if not self._can_fund_tuning_trial():
                 stop_reason = "cost_ceiling"
@@ -2775,7 +2783,11 @@ class EvalLoopController:
                 )
                 miss_streak = 0
                 if not queue_cands:
-                    stop_reason = "exhausted"
+                    stop_reason = (
+                        "exclusion_work_limit"
+                        if exclusion_fallback_reason is not None
+                        else "exhausted"
+                    )
                     break
 
         effective_search_space = (

@@ -3,8 +3,9 @@
 ## 0.1.1
 
 - Resumed combination searches replay the recorded `included_levers` lever set instead of recomputing default levers.
-- An all-excluded combination search stops early without walking the Cartesian product and records the fallback reason (and stops after `MAX_EXCLUSION_COUNT_STEPS` consecutive excluded candidates when the exact exclusion count is unknown).
+- An all-excluded combination search stops early without walking the Cartesian product and records the fallback reason (and stops with `stop_reason` `exclusion_work_limit` after `MAX_EXCLUSION_COUNT_STEPS` consecutive excluded candidates when the exact exclusion count is unknown).
 - Holdout history locking adds a Windows lock fallback using `msvcrt.locking` and exits with code 2 when no file lock is available.
+- `holdout_open.history_scope` is now always an object with `scope` and `lock`, and the report shows the lock name.
 - Event log tail repair runs only after resumed declaration and holdout history path checks pass.
 - Every cost gate uses a shared relative cost tolerance (`1e-9`) instead of a fixed absolute allowance.
 - Resuming after a recorded `combination_plan` in the crash window before combination search starts records a declined `combination_plan` entry when new advice differs.

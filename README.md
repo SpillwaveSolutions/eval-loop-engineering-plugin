@@ -53,8 +53,10 @@ Run the shipped synthetic demo from any working directory. It runs the controlle
 `CLAUDE_PLUGIN_ROOT` is not set in the Claude Code Bash tool. The skill resolves the launcher from the installed plugin directory, which is two directories above `skills/eval-loop/SKILL.md`, by default `~/.claude/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/<version>/scripts/eval_loop.py`:
 
 ```bash
-python3 ~/.claude/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/0.1.1/scripts/eval_loop.py demo --run-dir runs/demo-claude/run
+python3 ~/.claude/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/<version>/scripts/eval_loop.py demo --run-dir runs/demo-claude/run
 ```
+
+In the Claude Code and Codex cache paths, `<version>` is the installed plugin version.
 
 If `CLAUDE_PLUGIN_ROOT` is set in your environment, you can run:
 
@@ -67,7 +69,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/eval_loop.py" demo --run-dir runs/demo-cl
 Run the launcher from the installed plugin directory (by default under `~/.codex/plugins/cache/`):
 
 ```bash
-python3 ~/.codex/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/0.1.1/scripts/eval_loop.py demo --run-dir runs/demo-codex/run
+python3 ~/.codex/plugins/cache/eval-loop-engineering-marketplace/eval-loop-engineering/<version>/scripts/eval_loop.py demo --run-dir runs/demo-codex/run
 ```
 
 ### Grok Build
@@ -175,7 +177,7 @@ Field reference and defaults:
 | `cost_ceiling` | No | `null` | Optional positive hard cost ceiling. Requires `cost_bound_per_repeat` or `cost_bound_per_eval` in `harness`. |
 | `tuning_dataset` | Yes | None | Path to the tuning dataset manifest JSON. |
 | `holdout_dataset` | Yes | None | Path to the holdout dataset manifest JSON. Must be disjoint from tuning by case ID and content hash. |
-| `holdout_history_path` | No | `<run-dir-parent>/holdout-history.jsonl` | Path to the shared holdout digest history file. The history file must not be a dataset or a link to one, and every history row needs `holdout_digest` and `run_id`. The holdout history lock works on POSIX only, so concurrent access to a shared history file is safe on POSIX only. |
+| `holdout_history_path` | No | `<run-dir-parent>/holdout-history.jsonl` | Path to the shared holdout digest history file. The history file must not be a dataset or a link to one, and every history row needs `holdout_digest` and `run_id`. The holdout history lock uses `fcntl` on POSIX and `msvcrt` on Windows, and the run exits 2 when neither is available. |
 | `harness` | Yes | None | Either `{"command": [...]}` or `{"python": "module:function"}`, plus optional `cost_bound_per_repeat` (per-repeat limit), `cost_bound_per_eval` (enforced on the total cost of one evaluation summed across seeds, not split evenly per repeat), and `timeout_seconds` (positive number, command harnesses only). |
 | `scorer_revision` | Yes | None | Revision identifier for the scorer. |
 | `harness_revision` | Yes | None | Revision identifier for the harness. |
