@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"id": "hold-001", "content": "holdout case delta"},
+    {"id": "hold-002", "content": "holdout case epsilon"},
+    {"id": "hold-003", "content": "holdout case zeta"}
+  ]
+}

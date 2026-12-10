@@ -1,0 +1,6 @@
+{
+  "cases": [
+    {"id": "tune-001", "content": "distinct holdout content with duplicate id"},
+    {"id": "hold-002", "content": "holdout case epsilon"}
+  ]
+}

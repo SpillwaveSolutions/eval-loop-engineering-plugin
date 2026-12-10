@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {"id": "demo-hold-001", "content": "synthetic holdout prompt 1: draft incident update"},
+    {"id": "demo-hold-002", "content": "synthetic holdout prompt 2: triage bug report"},
+    {"id": "demo-hold-003", "content": "synthetic holdout prompt 3: parse contract clause"},
+    {"id": "demo-hold-004", "content": "synthetic holdout prompt 4: verify billing rule"}
+  ]
+}

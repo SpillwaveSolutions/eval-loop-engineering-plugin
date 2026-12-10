@@ -1,0 +1,7 @@
+{
+  "cases": [
+    {"id": "tune-001", "content": "tuning case alpha"},
+    {"id": "tune-002", "content": "tuning case beta"},
+    {"id": "tune-003", "content": "tuning case gamma"}
+  ]
+}

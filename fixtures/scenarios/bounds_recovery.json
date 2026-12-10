@@ -1,0 +1,16 @@
+{
+  "description": "SPEC §6 row 5: bounds, cost ceiling, exhaustion, interrupted reservation recovery, unavailable Council.",
+  "default": {
+    "primary": 100.0,
+    "secondary": {"latency_ms": 40.0},
+    "guardrails": {"error_rate": 0.01},
+    "cost": 2.0
+  },
+  "table": {
+    "{\"A\":\"A0\",\"B\":\"B0\"}": {"primary": 100.0, "cost": 2.0},
+    "{\"A\":\"A1\",\"B\":\"B0\"}": {"primary": 106.0, "cost": 2.0},
+    "{\"A\":\"A2\",\"B\":\"B0\"}": {"primary": 104.0, "cost": 2.0},
+    "{\"A\":\"A0\",\"B\":\"B1\"}": {"primary": 105.0, "cost": 2.0},
+    "{\"A\":\"A1\",\"B\":\"B1\"}": {"primary": 112.0, "cost": 2.0}
+  }
+}

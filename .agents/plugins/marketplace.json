@@ -1,0 +1,20 @@
+{
+  "name": "eval-loop-engineering-marketplace",
+  "interface": {
+    "displayName": "Eval Loop Engineering"
+  },
+  "plugins": [
+    {
+      "name": "eval-loop-engineering",
+      "source": {
+        "source": "local",
+        "path": "."
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Coding"
+    }
+  ]
+}

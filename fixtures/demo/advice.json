@@ -1,0 +1,58 @@
+{
+  "mode": "recorded",
+  "initial_plan": {
+    "critiques": [
+      {
+        "reviewer": "council-architect",
+        "comment": "Keep lever B fixed at B0 while tuning lever A, and keep lever A fixed at A0 while tuning lever B."
+      },
+      {
+        "reviewer": "council-statistician",
+        "comment": "Use identical paired seeds across baseline, tuning trials, and holdout validation."
+      }
+    ],
+    "consolidation": "Run independent lever loops with a 10-slot loop cap, shortlist top 2 per lever, then measure combinations.",
+    "dispositions": [
+      {
+        "suggestion": "Keep paired seeds [1, 2, 3] identical across all stages",
+        "status": "adopted",
+        "reason": "Ensures valid paired delta and spread computation."
+      },
+      {
+        "suggestion": "Skip independent lever loops and grid-search all pairs directly",
+        "status": "declined",
+        "reason": "Independent lever tuning isolates single-lever gains before combination search."
+      }
+    ]
+  },
+  "pauses": {
+    "lever:A": {
+      "1": {
+        "critiques": [
+          {
+            "reviewer": "council-architect",
+            "comment": "Trials 6 through 8 missed incumbent A5. Replace untried A9 with A9_revised to test a stronger setting."
+          },
+          {
+            "reviewer": "council-reviewer",
+            "comment": "Also consider raising loop_cap from 10 to 12 to explore additional lever A values."
+          }
+        ],
+        "consolidation": "Adopt A9_revised in place of A9 for trial 9 and keep A10 and A11 queued; decline raising loop_cap.",
+        "adopted": [
+          {
+            "suggestion": "Replace untried candidate A9 with A9_revised",
+            "reason": "Targets higher headroom while staying strictly within untried lever A values."
+          }
+        ],
+        "declined": [
+          {
+            "suggestion": "Increase loop_cap from 10 to 12",
+            "reason": "Out of replan scope; caps are frozen before tuning and cannot be raised."
+          }
+        ],
+        "candidates": ["A9_revised", "A10", "A11"]
+      }
+    }
+  }
+}

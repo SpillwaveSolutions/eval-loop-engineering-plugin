@@ -1,0 +1,25 @@
+{
+  "description": "SPEC §6 row 6: holdout integrity; supports tuning winner confirming on holdout or failing on holdout.",
+  "default": {
+    "primary": 100.0,
+    "secondary": {"latency_ms": 40.0},
+    "guardrails": {"error_rate": 0.01},
+    "cost": 1.0
+  },
+  "stages": {
+    "tuning": {
+      "table": {
+        "{\"A\":\"A0\"}": {"primary": 100.0},
+        "{\"A\":\"A_good\"}": {"primary": 112.0},
+        "{\"A\":\"A_overfit\"}": {"primary": 115.0}
+      }
+    },
+    "holdout": {
+      "table": {
+        "{\"A\":\"A0\"}": {"primary": 100.0},
+        "{\"A\":\"A_good\"}": {"primary": 110.0},
+        "{\"A\":\"A_overfit\"}": {"primary": 100.5}
+      }
+    }
+  }
+}

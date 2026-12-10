@@ -1,0 +1,38 @@
+{
+  "description": "Shipped demo oracle scenario: two independent levers, 3 consecutive misses at lever A trials 6-8 with replan, unchanged 10-trial cap, combination interaction where joint rank-one loses to (A5, B1), and fresh holdout confirmation.",
+  "default": {
+    "primary": 100.0,
+    "secondary": {"latency_ms": 50.0},
+    "guardrails": {"error_rate": 0.01},
+    "cost": 1.0
+  },
+  "table": {
+    "{\"A\":\"A0\",\"B\":\"B0\"}": {"primary": 100.0, "secondary": {"latency_ms": 50.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A1\",\"B\":\"B0\"}": {"primary": 102.0, "secondary": {"latency_ms": 49.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A2\",\"B\":\"B0\"}": {"primary": 104.0, "secondary": {"latency_ms": 48.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A3\",\"B\":\"B0\"}": {"primary": 106.0, "secondary": {"latency_ms": 48.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A4\",\"B\":\"B0\"}": {"primary": 108.0, "secondary": {"latency_ms": 47.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A5\",\"B\":\"B0\"}": {"primary": 110.0, "secondary": {"latency_ms": 46.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A6\",\"B\":\"B0\"}": {"primary": 107.0, "secondary": {"latency_ms": 47.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A7\",\"B\":\"B0\"}": {"primary": 105.0, "secondary": {"latency_ms": 48.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A8\",\"B\":\"B0\"}": {"primary": 103.0, "secondary": {"latency_ms": 49.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A9\",\"B\":\"B0\"}": {"primary": 104.0, "secondary": {"latency_ms": 49.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A9_revised\",\"B\":\"B0\"}": {"primary": 112.0, "secondary": {"latency_ms": 45.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A10\",\"B\":\"B0\"}": {"primary": 109.0, "secondary": {"latency_ms": 46.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A11\",\"B\":\"B0\"}": {"primary": 125.0, "secondary": {"latency_ms": 42.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A0\",\"B\":\"B1\"}": {"primary": 109.0, "secondary": {"latency_ms": 47.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A0\",\"B\":\"B2\"}": {"primary": 107.0, "secondary": {"latency_ms": 48.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A9_revised\",\"B\":\"B1\"}": {"primary": 101.0, "secondary": {"latency_ms": 51.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A9_revised\",\"B\":\"B2\"}": {"primary": 110.0, "secondary": {"latency_ms": 46.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A5\",\"B\":\"B1\"}": {"primary": 118.0, "secondary": {"latency_ms": 44.0}, "guardrails": {"error_rate": 0.01}},
+    "{\"A\":\"A5\",\"B\":\"B2\"}": {"primary": 109.0, "secondary": {"latency_ms": 47.0}, "guardrails": {"error_rate": 0.01}}
+  },
+  "stages": {
+    "holdout": {
+      "table": {
+        "{\"A\":\"A0\",\"B\":\"B0\"}": {"primary": 100.0, "secondary": {"latency_ms": 50.0}, "guardrails": {"error_rate": 0.01}},
+        "{\"A\":\"A5\",\"B\":\"B1\"}": {"primary": 117.0, "secondary": {"latency_ms": 44.0}, "guardrails": {"error_rate": 0.01}}
+      }
+    }
+  }
+}
