@@ -359,7 +359,7 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIn("timed out", str(ctx.exception).lower())
 
     def test_l4_package_version_matches_manifests(self) -> None:
-        self.assertEqual(eval_loop.__version__, "0.1.0")
+        self.assertEqual(eval_loop.__version__, "0.1.1")
 
 
 if __name__ == "__main__":

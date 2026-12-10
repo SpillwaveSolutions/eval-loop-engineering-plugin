@@ -12,11 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 from .advisor import (
     Advisor,
     DeclarationError,
@@ -24,10 +19,12 @@ from .advisor import (
     validate_combination_replan,
     validate_lever_replan,
 )
+from .filelock import lock_kind, locked_file
 from .harness import HarnessAdapter, HarnessError, RepeatResult
 from .record import EventStore, sha256_canonical, sha256_text, utc_now_iso
 from .report import generate_report_files
 from .rules import (
+    MAX_EXCLUSION_COUNT_STEPS,
     CombinationCandidate,
     ShortlistCandidate,
     ShortlistEntry,
@@ -47,6 +44,7 @@ from .rules import (
     paired_deltas,
     rank_shortlist,
     select_influential_levers,
+    within_cost_limit,
 )
 
 CONTROLLER_VERSION = "1.0.0"
@@ -576,7 +574,8 @@ class EvalLoopController:
         """Return (seen_by_other_run, seen_by_this_run) for holdout_digest."""
         seen_by_other = False
         seen_by_self = False
-        for line_no, line in enumerate(f, start=1):
+        for line_no, raw_line in enumerate(f, start=1):
+            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
             s = line.strip()
             if not s:
                 continue
@@ -612,8 +611,8 @@ class EvalLoopController:
         self,
         holdout_digest: str,
         frozen_config_digest: str,
-    ) -> tuple[bool, Path]:
-        """Atomically check prior use (ignoring this run) and record this run under flock."""
+    ) -> tuple[bool, Path, str]:
+        """Atomically check prior use (ignoring this run) and record this run under a file lock."""
         hpath = self._history_path()
         _validate_holdout_history_path(
             hpath,
@@ -621,50 +620,49 @@ class EvalLoopController:
             self.decl.holdout_dataset_path,
             run_dir=self.run_dir,
         )
+        kind = lock_kind("holdout history file")
+
         hpath.parent.mkdir(parents=True, exist_ok=True)
-        with hpath.open("a+", encoding="utf-8") as f:
-            if fcntl is not None:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            try:
-                hist_stat = os.fstat(f.fileno())
-                hist_id = (hist_stat.st_dev, hist_stat.st_ino)
-                for protected_name, protected_path in (
-                    ("tuning_dataset", self.decl.tuning_dataset_path),
-                    ("holdout_dataset", self.decl.holdout_dataset_path),
-                    ("events.jsonl", self.store.events_path),
-                ):
-                    try:
-                        p_stat = os.stat(protected_path)
-                    except FileNotFoundError:
-                        continue
-                    if (p_stat.st_dev, p_stat.st_ino) == hist_id:
-                        raise DeclarationError(
-                            f"holdout history file is the same file as {protected_name}"
-                        )
-                f.seek(0)
-                seen_by_other, seen_by_self = self._scan_holdout_history_file(f, holdout_digest)
-                if not seen_by_self:
-                    entry = {
-                        "holdout_digest": holdout_digest,
-                        "run_id": self.store.run_id,
-                        "time": utc_now_iso(),
-                        "frozen_config_digest": frozen_config_digest,
-                    }
+        with locked_file(hpath, "holdout history file") as f:
+            fd = f.fileno()
+            hist_stat = os.fstat(fd)
+            hist_id = (hist_stat.st_dev, hist_stat.st_ino)
+            for protected_name, protected_path in (
+                ("tuning_dataset", self.decl.tuning_dataset_path),
+                ("holdout_dataset", self.decl.holdout_dataset_path),
+                ("events.jsonl", self.store.events_path),
+            ):
+                try:
+                    p_stat = os.stat(protected_path)
+                except FileNotFoundError:
+                    continue
+                if (p_stat.st_dev, p_stat.st_ino) == hist_id:
+                    raise DeclarationError(
+                        f"holdout history file is the same file as {protected_name}"
+                    )
+            f.seek(0)
+            seen_by_other, seen_by_self = self._scan_holdout_history_file(f, holdout_digest)
+            if not seen_by_self:
+                entry = {
+                    "holdout_digest": holdout_digest,
+                    "run_id": self.store.run_id,
+                    "time": utc_now_iso(),
+                    "frozen_config_digest": frozen_config_digest,
+                }
+                f.seek(0, os.SEEK_END)
+                size = os.fstat(fd).st_size
+                if size > 0:
+                    f.seek(size - 1)
+                    last_byte = f.read(1)
                     f.seek(0, os.SEEK_END)
-                    size = os.fstat(f.fileno()).st_size
-                    if size > 0:
-                        f.buffer.seek(size - 1)
-                        last_byte = f.buffer.read(1)
-                        f.seek(0, os.SEEK_END)
-                        if last_byte != b"\n":
-                            f.write("\n")
-                    f.write(json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
-            finally:
-                if fcntl is not None:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-        return seen_by_other, hpath
+                    if last_byte != b"\n":
+                        f.write(b"\n")
+                f.write(
+                    (json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+                )
+                f.flush()
+                os.fsync(fd)
+        return seen_by_other, hpath, kind
 
     def _ensure_holdout_history_recorded(
         self,
@@ -672,7 +670,7 @@ class EvalLoopController:
         frozen_config_digest: str,
     ) -> Path:
         """Ensure this run's holdout digest is recorded in history without duplicating it."""
-        _, hpath = self._check_and_record_holdout_history(holdout_digest, frozen_config_digest)
+        _, hpath, _ = self._check_and_record_holdout_history(holdout_digest, frozen_config_digest)
         return hpath
 
     def _can_fund_tuning_trial(self) -> bool:
@@ -681,7 +679,7 @@ class EvalLoopController:
         assert self.eval_cost_bound is not None
         reserved_validation = 2.0 * self.eval_cost_bound
         needed = self._total_cost_spent + self.eval_cost_bound + reserved_validation
-        return needed <= self.decl.cost_ceiling + 1e-12
+        return within_cost_limit(needed, self.decl.cost_ceiling)
 
     def _can_fund_validation(self, identical_configs: bool) -> bool:
         if self.decl.cost_ceiling is None:
@@ -689,7 +687,7 @@ class EvalLoopController:
         assert self.eval_cost_bound is not None
         evals_needed = 1.0 if identical_configs else 2.0
         needed = self._total_cost_spent + evals_needed * self.eval_cost_bound
-        return needed <= self.decl.cost_ceiling + 1e-12
+        return within_cost_limit(needed, self.decl.cost_ceiling)
 
     def _measure_config(
         self,
@@ -740,7 +738,7 @@ class EvalLoopController:
             accumulated_cost += res.cost
             if (
                 self.eval_cost_bound is not None
-                and accumulated_cost > self.eval_cost_bound + 1e-12
+                and not within_cost_limit(accumulated_cost, self.eval_cost_bound)
             ):
                 raise HarnessError(
                     f"Evaluation cost ({accumulated_cost}) exceeds declared "
@@ -928,6 +926,7 @@ class EvalLoopController:
                 lid = ev["affected_loop"]
                 ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
                 ls["queue_override"] = ev.get("candidates")
+                ls["exclusion_fallback_reason"] = ev.get("exclusion_fallback_reason")
                 ls["miss_streak"] = 0
                 ls["pending_pause"] = None
             elif et == "pause":
@@ -1014,6 +1013,10 @@ class EvalLoopController:
                 lid = ev["loop_id"]
                 ls = state["loop_states"].setdefault(lid, self._empty_loop_state())
                 ls["started"] = True
+                if isinstance(ev.get("included_levers"), list):
+                    ls["included_levers"] = [str(x) for x in ev["included_levers"]]
+                if ev.get("exclusion_fallback_reason") is not None:
+                    ls["exclusion_fallback_reason"] = ev.get("exclusion_fallback_reason")
             elif et == "loop_stop":
                 state["completed_loops"].add(ev["loop_id"])
                 state["loop_stop_incumbent_ids"][ev["loop_id"]] = ev.get("incumbent_id")
@@ -1063,16 +1066,20 @@ class EvalLoopController:
             "pause_index": 0,
             "pending_pause": None,
             "queue_override": None,
+            "exclusion_fallback_reason": None,
             "measured_count": 0,
             "started": False,
             "has_reservation": False,
+            "included_levers": None,
         }
 
     def run(self, *, stop_at: str | None = None) -> dict[str, Any]:
         """Execute (or resume) the full evaluation loop and return the generated report dict."""
         if stop_at is not None and stop_at != "combination-plan":
             raise DeclarationError(f"Unsupported stop_at target: {stop_at!r}")
+        lock_kind("holdout history file")
         state = self._reconstruct_state()
+        self.store.repair_tail()
 
         # Reconcile any unfinished reservations before proceeding.
         for res in state["unfinished_reservations"]:
@@ -1146,7 +1153,9 @@ class EvalLoopController:
         if baseline is None:
             if self.decl.cost_ceiling is not None:
                 assert self.eval_cost_bound is not None
-                if self._total_cost_spent + self.eval_cost_bound > self.decl.cost_ceiling + 1e-12:
+                if not within_cost_limit(
+                    self._total_cost_spent + self.eval_cost_bound, self.decl.cost_ceiling
+                ):
                     if state["report"] is None:
                         self.store.append(
                             "report",
@@ -1402,18 +1411,19 @@ class EvalLoopController:
                             f"actual={actual_holdout_digest}"
                         )
 
-                    previously_seen, hpath = self._check_and_record_holdout_history(
-                        self._holdout_digest,
-                        frozen_digest,
+                    previously_seen, hpath, history_lock_kind = (
+                        self._check_and_record_holdout_history(
+                            self._holdout_digest,
+                            frozen_digest,
+                        )
                     )
                     prior_use_status = "previously_seen" if previously_seen else "fresh"
 
                     self._holdout_opened = True
-                    history_scope: Any = (
-                        f"shared history file ({hpath.name})"
-                        if fcntl is not None
-                        else {"scope": f"shared history file ({hpath.name})", "lock": "none"}
-                    )
+                    history_scope: dict[str, str] = {
+                        "scope": f"shared history file ({hpath.name})",
+                        "lock": history_lock_kind,
+                    }
                     holdout_open_ev = self.store.append(
                         "holdout_open",
                         {
@@ -1956,6 +1966,8 @@ class EvalLoopController:
             },
         )
 
+    _EXCLUDED_TOO_EXPENSIVE_REASON = "exact exclusion count exceeded work bound"
+
     @staticmethod
     def _advice_plan_payload(plan_adv: Any) -> dict[str, Any]:
         return {
@@ -1965,139 +1977,198 @@ class EvalLoopController:
             "order": plan_adv.order,
         }
 
-    def _resolve_combination_plan(
+    @staticmethod
+    def _excluded_tuple_fields(
+        excluded_count: int | None,
+        excluded_reason: str | None,
+    ) -> dict[str, Any]:
+        fields: dict[str, Any] = {"excluded_tuples": excluded_count}
+        if excluded_count is None:
+            fields["search_space_excluded"] = None
+            fields["excluded_tuples_reason"] = excluded_reason
+        return fields
+
+    @classmethod
+    def _combination_plan_payload(
+        cls,
+        *,
+        source: str,
+        reason: str | None,
+        levers: list[str],
+        exclude: list[dict[str, Any]],
+        order: list[dict[str, Any]],
+        declined: list[dict[str, Any]],
+        search_space_size: int,
+        excluded_count: int | None,
+        excluded_reason: str | None,
+        default_plan: dict[str, Any],
+        plan_digest: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "source": source,
+            "reason": reason,
+            "levers": list(levers),
+            "exclude": exclude,
+            "order": order,
+            "declined": declined,
+            "search_space_size": search_space_size,
+            "default_plan": default_plan,
+        }
+        payload.update(cls._excluded_tuple_fields(excluded_count, excluded_reason))
+        if plan_digest is not None:
+            payload["plan_digest"] = plan_digest
+        return payload
+
+    def _resolve_existing_combination_plan(
         self,
         shortlists: dict[str, list[ShortlistEntry]],
-        baseline: Measurement,
+        summary: dict[str, Any],
         *,
-        existing_plan: dict[str, Any] | None,
-        has_checkpoint: bool,
-        combo_started: bool = False,
+        existing_plan: dict[str, Any],
+        combo_started: bool,
     ) -> dict[str, Any]:
-        """Resolve the active combination plan (agent or default) and emit combination_plan if needed."""
-        summary = self._compute_default_combination_summary(shortlists, baseline)
+        default_included_levers: list[str] = summary["default_included_levers"]
+        default_plan: dict[str, Any] = summary["default_plan"]
+        chosen_levers = list(existing_plan.get("levers", default_included_levers))
+        applied_excludes = [dict(p) for p in existing_plan.get("exclude", [])]
+        explicit_order_cands: list[CombinationCandidate] = []
+        for cfg in existing_plan.get("order", []):
+            if not isinstance(cfg, dict):
+                continue
+            cand = build_combination_candidate(
+                cfg, shortlists, chosen_levers, self.decl.baseline_config
+            )
+            if cand is not None:
+                explicit_order_cands.append(cand)
+        search_space_size = count_combination_search_space(
+            shortlists, chosen_levers, self.decl.baseline_config
+        )
+        excluded_count: int | None = (
+            count_excluded_combination_tuples(
+                shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
+            )
+            if applied_excludes
+            else 0
+        )
+        excluded_reason: str | None = (
+            self._EXCLUDED_TOO_EXPENSIVE_REASON if excluded_count is None else None
+        )
+
+        plan_adv = self.advisor.get_combination_plan()
+        if plan_adv is not None:
+            adv_payload = self._advice_plan_payload(plan_adv)
+            adv_digest = sha256_canonical(adv_payload)
+            same_as_existing = (
+                existing_plan.get("source") == "agent"
+                and existing_plan.get("plan_digest") == adv_digest
+            )
+            if not same_as_existing:
+                decline_reason = (
+                    "combination search already started"
+                    if combo_started
+                    else "combination plan already recorded"
+                )
+                declined_payload = self._combination_plan_payload(
+                    source=existing_plan.get("source", "default"),
+                    reason=existing_plan.get("reason"),
+                    levers=chosen_levers,
+                    exclude=applied_excludes,
+                    order=[dict(c.config) for c in explicit_order_cands],
+                    declined=[
+                        {
+                            "part": "combination_plan",
+                            "item": adv_payload,
+                            "reason": decline_reason,
+                        }
+                    ],
+                    search_space_size=search_space_size,
+                    excluded_count=excluded_count,
+                    excluded_reason=excluded_reason,
+                    default_plan=default_plan,
+                    plan_digest=existing_plan.get("plan_digest"),
+                )
+                self.store.append("combination_plan", declined_payload)
+
+        return {
+            "summary": summary,
+            "lever_names": chosen_levers,
+            "applied_excludes": applied_excludes,
+            "explicit_order_cands": explicit_order_cands,
+            "search_space_size": search_space_size,
+            "excluded_count": excluded_count,
+            "excluded_reason": excluded_reason,
+            "plan_active": True,
+        }
+
+    def _resolve_started_default_combination_plan(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        summary: dict[str, Any],
+        *,
+        recorded_included_levers: list[str] | None,
+    ) -> dict[str, Any]:
+        default_included_levers: list[str] = summary["default_included_levers"]
+        default_plan: dict[str, Any] = summary["default_plan"]
+        chosen_levers = (
+            list(recorded_included_levers)
+            if recorded_included_levers is not None
+            else list(default_included_levers)
+        )
+        search_space_size = count_combination_search_space(
+            shortlists, chosen_levers, self.decl.baseline_config
+        )
+        plan_adv = self.advisor.get_combination_plan()
+        if plan_adv is not None:
+            self.store.append(
+                "combination_plan",
+                self._combination_plan_payload(
+                    source="default",
+                    reason=None,
+                    levers=chosen_levers,
+                    exclude=[],
+                    order=[],
+                    declined=[
+                        {
+                            "part": "combination_plan",
+                            "item": self._advice_plan_payload(plan_adv),
+                            "reason": "combination search already started",
+                        }
+                    ],
+                    search_space_size=search_space_size,
+                    excluded_count=0,
+                    excluded_reason=None,
+                    default_plan=default_plan,
+                ),
+            )
+        return {
+            "summary": summary,
+            "lever_names": chosen_levers,
+            "applied_excludes": [],
+            "explicit_order_cands": [],
+            "search_space_size": search_space_size,
+            "excluded_count": 0,
+            "excluded_reason": None,
+            "plan_active": False,
+        }
+
+    def _resolve_fresh_combination_plan(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        summary: dict[str, Any],
+        *,
+        has_checkpoint: bool,
+    ) -> dict[str, Any]:
         all_lever_names: list[str] = summary["all_lever_names"]
         default_included_levers: list[str] = summary["default_included_levers"]
         default_plan: dict[str, Any] = summary["default_plan"]
         baseline_key = canonical_json(self.decl.baseline_config)
-        excluded_too_expensive_reason = "exact exclusion count exceeded work bound"
-
-        if existing_plan is not None:
-            chosen_levers = list(existing_plan.get("levers", default_included_levers))
-            applied_excludes = [dict(p) for p in existing_plan.get("exclude", [])]
-            explicit_order_cands: list[CombinationCandidate] = []
-            for cfg in existing_plan.get("order", []):
-                if not isinstance(cfg, dict):
-                    continue
-                cand = build_combination_candidate(
-                    cfg, shortlists, chosen_levers, self.decl.baseline_config
-                )
-                if cand is not None:
-                    explicit_order_cands.append(cand)
-            search_space_size = count_combination_search_space(
-                shortlists, chosen_levers, self.decl.baseline_config
-            )
-            excluded_count: int | None = (
-                count_excluded_combination_tuples(
-                    shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
-                )
-                if applied_excludes
-                else 0
-            )
-            excluded_reason: str | None = (
-                excluded_too_expensive_reason if excluded_count is None else None
-            )
-
-            plan_adv = self.advisor.get_combination_plan()
-            if combo_started and plan_adv is not None:
-                adv_payload = self._advice_plan_payload(plan_adv)
-                adv_digest = sha256_canonical(adv_payload)
-                same_as_existing = (
-                    existing_plan.get("source") == "agent"
-                    and existing_plan.get("plan_digest") == adv_digest
-                )
-                if not same_as_existing:
-                    declined_payload: dict[str, Any] = {
-                        "source": existing_plan.get("source", "default"),
-                        "reason": existing_plan.get("reason"),
-                        "levers": list(chosen_levers),
-                        "exclude": applied_excludes,
-                        "order": [dict(c.config) for c in explicit_order_cands],
-                        "declined": [
-                            {
-                                "part": "combination_plan",
-                                "item": adv_payload,
-                                "reason": "combination search already started",
-                            }
-                        ],
-                        "search_space_size": search_space_size,
-                        "excluded_tuples": excluded_count,
-                        "default_plan": default_plan,
-                    }
-                    if existing_plan.get("plan_digest") is not None:
-                        declined_payload["plan_digest"] = existing_plan["plan_digest"]
-                    if excluded_count is None:
-                        declined_payload["search_space_excluded"] = None
-                        declined_payload["excluded_tuples_reason"] = excluded_reason
-                    self.store.append("combination_plan", declined_payload)
-
-            return {
-                "summary": summary,
-                "lever_names": chosen_levers,
-                "applied_excludes": applied_excludes,
-                "explicit_order_cands": explicit_order_cands,
-                "search_space_size": search_space_size,
-                "excluded_count": excluded_count,
-                "excluded_reason": excluded_reason,
-                "plan_active": True,
-            }
-
-        if combo_started:
-            chosen_levers = list(default_included_levers)
-            applied_excludes = []
-            explicit_order_cands = []
-            search_space_size = count_combination_search_space(
-                shortlists, chosen_levers, self.decl.baseline_config
-            )
-            plan_adv = self.advisor.get_combination_plan()
-            if plan_adv is not None:
-                self.store.append(
-                    "combination_plan",
-                    {
-                        "source": "default",
-                        "reason": None,
-                        "levers": list(chosen_levers),
-                        "exclude": [],
-                        "order": [],
-                        "declined": [
-                            {
-                                "part": "combination_plan",
-                                "item": self._advice_plan_payload(plan_adv),
-                                "reason": "combination search already started",
-                            }
-                        ],
-                        "search_space_size": search_space_size,
-                        "excluded_tuples": 0,
-                        "default_plan": default_plan,
-                    },
-                )
-            return {
-                "summary": summary,
-                "lever_names": chosen_levers,
-                "applied_excludes": applied_excludes,
-                "explicit_order_cands": explicit_order_cands,
-                "search_space_size": search_space_size,
-                "excluded_count": 0,
-                "excluded_reason": None,
-                "plan_active": False,
-            }
 
         plan_adv = self.advisor.get_combination_plan()
         plan_digest: str | None = None
         if plan_adv is None:
             chosen_levers = list(default_included_levers)
-            applied_excludes = []
-            explicit_order_cands = []
+            applied_excludes: list[dict[str, Any]] = []
+            explicit_order_cands: list[CombinationCandidate] = []
             declined_parts: list[dict[str, Any]] = []
             source = "default"
             plan_reason: str | None = None
@@ -2254,32 +2325,31 @@ class EvalLoopController:
         search_space_size = count_combination_search_space(
             shortlists, chosen_levers, self.decl.baseline_config
         )
-        excluded_count = (
+        excluded_count: int | None = (
             count_excluded_combination_tuples(
                 shortlists, chosen_levers, self.decl.baseline_config, applied_excludes
             )
             if applied_excludes
             else 0
         )
-        excluded_reason = excluded_too_expensive_reason if excluded_count is None else None
+        excluded_reason: str | None = (
+            self._EXCLUDED_TOO_EXPENSIVE_REASON if excluded_count is None else None
+        )
 
         if emit_plan:
-            plan_payload: dict[str, Any] = {
-                "source": source,
-                "reason": plan_reason,
-                "levers": list(chosen_levers),
-                "exclude": applied_excludes,
-                "order": [dict(c.config) for c in explicit_order_cands],
-                "declined": declined_parts,
-                "search_space_size": search_space_size,
-                "excluded_tuples": excluded_count,
-                "default_plan": default_plan,
-            }
-            if plan_digest is not None:
-                plan_payload["plan_digest"] = plan_digest
-            if excluded_count is None:
-                plan_payload["search_space_excluded"] = None
-                plan_payload["excluded_tuples_reason"] = excluded_reason
+            plan_payload = self._combination_plan_payload(
+                source=source,
+                reason=plan_reason,
+                levers=chosen_levers,
+                exclude=applied_excludes,
+                order=[dict(c.config) for c in explicit_order_cands],
+                declined=declined_parts,
+                search_space_size=search_space_size,
+                excluded_count=excluded_count,
+                excluded_reason=excluded_reason,
+                default_plan=default_plan,
+                plan_digest=plan_digest,
+            )
             self.store.append("combination_plan", plan_payload)
 
         return {
@@ -2292,6 +2362,37 @@ class EvalLoopController:
             "excluded_reason": excluded_reason,
             "plan_active": emit_plan,
         }
+
+    def _resolve_combination_plan(
+        self,
+        shortlists: dict[str, list[ShortlistEntry]],
+        baseline: Measurement,
+        *,
+        existing_plan: dict[str, Any] | None,
+        has_checkpoint: bool,
+        combo_started: bool = False,
+        recorded_included_levers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve the active combination plan (agent or default) and emit combination_plan if needed."""
+        summary = self._compute_default_combination_summary(shortlists, baseline)
+        if existing_plan is not None:
+            return self._resolve_existing_combination_plan(
+                shortlists,
+                summary,
+                existing_plan=existing_plan,
+                combo_started=combo_started,
+            )
+        if combo_started:
+            return self._resolve_started_default_combination_plan(
+                shortlists,
+                summary,
+                recorded_included_levers=recorded_included_levers,
+            )
+        return self._resolve_fresh_combination_plan(
+            shortlists,
+            summary,
+            has_checkpoint=has_checkpoint,
+        )
 
     def _run_combination_loop(
         self,
@@ -2314,6 +2415,7 @@ class EvalLoopController:
             existing_plan=existing_plan,
             has_checkpoint=has_checkpoint,
             combo_started=combo_started,
+            recorded_included_levers=ls.get("included_levers"),
         )
         summary = resolved["summary"]
         max_influence = summary["max_influence"]
@@ -2326,6 +2428,79 @@ class EvalLoopController:
         excluded_reason: str | None = resolved["excluded_reason"]
         plan_active: bool = resolved["plan_active"]
         baseline_key = canonical_json(self.decl.baseline_config)
+
+        trials_used: int = ls["trials_used"]
+        miss_streak: int = ls["miss_streak"]
+        incumbent: Measurement = ls["incumbent"] or baseline
+        tried_config_keys: set[str] = set(ls["tried_config_keys"])
+        pause_index: int = ls["pause_index"]
+        measured_count: int = ls["measured_count"]
+
+        all_excluded = (
+            search_space_size > 0
+            and excluded_count is not None
+            and excluded_count >= search_space_size
+        )
+
+        exclusion_fallback_reason: str | None = ls.get("exclusion_fallback_reason")
+        stop_reason = (
+            "exclusion_work_limit" if exclusion_fallback_reason is not None else "exhausted"
+        )
+        already_stopped = False
+        if trials_used >= self.decl.combination_cap:
+            stop_reason = "loop_cap"
+            already_stopped = True
+        elif self._total_trials_used >= self.decl.max_total_trials:
+            stop_reason = "skipped_max_total_trials" if trials_used == 0 else "max_total_trials"
+            already_stopped = True
+        elif not self._can_fund_tuning_trial():
+            stop_reason = "skipped_cost_ceiling" if trials_used == 0 else "cost_ceiling"
+            already_stopped = True
+
+        remaining_cap = max(0, self.decl.combination_cap - trials_used)
+        remaining_total = max(0, self.decl.max_total_trials - self._total_trials_used)
+        buffer_limit = min(remaining_cap, remaining_total)
+
+        queue_cands: list[CombinationCandidate] = []
+        if not (search_space_size == 0 or all_excluded) and not already_stopped and buffer_limit > 0:
+            if ls["queue_override"] is not None:
+                for item in ls["queue_override"]:
+                    if not isinstance(item, dict):
+                        continue
+                    cand = build_combination_candidate(
+                        item, shortlists, lever_names, self.decl.baseline_config
+                    )
+                    if cand is None:
+                        continue
+                    if applied_excludes and is_excluded_config(cand.config, applied_excludes):
+                        continue
+                    cfg_key = canonical_json(cand.config)
+                    if cfg_key not in tried_config_keys and cfg_key != baseline_key:
+                        queue_cands.append(cand)
+            else:
+                walk_state: dict[str, Any] = {}
+                for cand in iter_planned_combination_tuples(
+                    shortlists,
+                    lever_names,
+                    self.decl.baseline_config,
+                    explicit_order=explicit_order_cands,
+                    exclude_patterns=applied_excludes,
+                    max_consecutive_excluded=(
+                        MAX_EXCLUSION_COUNT_STEPS if excluded_count is None else None
+                    ),
+                    walk_state=walk_state,
+                ):
+                    cfg_key = canonical_json(cand.config)
+                    if cfg_key in tried_config_keys:
+                        continue
+                    queue_cands.append(cand)
+                    if len(queue_cands) >= buffer_limit:
+                        break
+                if walk_state.get("exclusion_limit_hit"):
+                    exclusion_fallback_reason = (
+                        f"stopped after {MAX_EXCLUSION_COUNT_STEPS} consecutive excluded candidates"
+                    )
+                    stop_reason = "exclusion_work_limit"
 
         if not ls.get("started"):
             start_payload: dict[str, Any] = {
@@ -2347,86 +2522,34 @@ class EvalLoopController:
                 "search_space_size": search_space_size,
             }
             if plan_active:
-                start_payload["excluded_tuples"] = excluded_count
-                if excluded_count is None:
-                    start_payload["search_space_excluded"] = None
-                    start_payload["excluded_tuples_reason"] = excluded_reason
+                start_payload.update(
+                    self._excluded_tuple_fields(excluded_count, excluded_reason)
+                )
+            if exclusion_fallback_reason is not None:
+                start_payload["exclusion_fallback_reason"] = exclusion_fallback_reason
             self.store.append("loop_start", start_payload)
 
-        trials_used: int = ls["trials_used"]
-        miss_streak: int = ls["miss_streak"]
-        incumbent: Measurement = ls["incumbent"] or baseline
-        tried_config_keys: set[str] = set(ls["tried_config_keys"])
-        pause_index: int = ls["pause_index"]
-        measured_count: int = ls["measured_count"]
-
-        if search_space_size == 0:
+        if search_space_size == 0 or all_excluded:
             stop_payload: dict[str, Any] = {
                 "loop_id": loop_id,
                 "loop_kind": "combination",
                 "strategy": "gain_sum_then_rank_sum",
-                "stop_reason": "nothing_to_search",
-                "trials_used": 0,
-                "evaluated_tuples": 0,
-                "search_space_size": 0,
+                "stop_reason": "nothing_to_search" if trials_used == 0 else "exhausted",
+                "trials_used": trials_used,
+                "evaluated_tuples": measured_count,
+                "search_space_size": search_space_size,
                 "coverage": None,
-                "miss_streak": 0,
-                "incumbent_id": "baseline",
+                "miss_streak": miss_streak,
+                "incumbent_id": incumbent.source_id,
             }
+            if all_excluded:
+                stop_payload["fallback_reason"] = "all combination tuples excluded"
             if plan_active:
-                stop_payload["excluded_tuples"] = excluded_count
-                if excluded_count is None:
-                    stop_payload["search_space_excluded"] = None
-                    stop_payload["excluded_tuples_reason"] = excluded_reason
+                stop_payload.update(
+                    self._excluded_tuple_fields(excluded_count, excluded_reason)
+                )
             self.store.append("loop_stop", stop_payload)
-            return baseline
-
-        stop_reason = "exhausted"
-        already_stopped = False
-        if trials_used >= self.decl.combination_cap:
-            stop_reason = "loop_cap"
-            already_stopped = True
-        elif self._total_trials_used >= self.decl.max_total_trials:
-            stop_reason = "skipped_max_total_trials" if trials_used == 0 else "max_total_trials"
-            already_stopped = True
-        elif not self._can_fund_tuning_trial():
-            stop_reason = "skipped_cost_ceiling" if trials_used == 0 else "cost_ceiling"
-            already_stopped = True
-
-        remaining_cap = max(0, self.decl.combination_cap - trials_used)
-        remaining_total = max(0, self.decl.max_total_trials - self._total_trials_used)
-        buffer_limit = min(remaining_cap, remaining_total)
-
-        queue_cands: list[CombinationCandidate] = []
-        if not already_stopped and buffer_limit > 0:
-            if ls["queue_override"] is not None:
-                for item in ls["queue_override"]:
-                    if not isinstance(item, dict):
-                        continue
-                    cand = build_combination_candidate(
-                        item, shortlists, lever_names, self.decl.baseline_config
-                    )
-                    if cand is None:
-                        continue
-                    if applied_excludes and is_excluded_config(cand.config, applied_excludes):
-                        continue
-                    cfg_key = canonical_json(cand.config)
-                    if cfg_key not in tried_config_keys and cfg_key != baseline_key:
-                        queue_cands.append(cand)
-            else:
-                for cand in iter_planned_combination_tuples(
-                    shortlists,
-                    lever_names,
-                    self.decl.baseline_config,
-                    explicit_order=explicit_order_cands,
-                    exclude_patterns=applied_excludes,
-                ):
-                    cfg_key = canonical_json(cand.config)
-                    if cfg_key in tried_config_keys:
-                        continue
-                    queue_cands.append(cand)
-                    if len(queue_cands) >= buffer_limit:
-                        break
+            return incumbent
 
         pending_pause = ls.get("pending_pause")
         if pending_pause is not None:
@@ -2441,6 +2564,7 @@ class EvalLoopController:
                 baseline_key=baseline_key,
                 trials_used=trials_used,
                 exclude_patterns=applied_excludes,
+                exclusion_fallback_reason=exclusion_fallback_reason,
                 emit_pause=False,
             )
             miss_streak = 0
@@ -2462,6 +2586,7 @@ class EvalLoopController:
                 baseline_key=baseline_key,
                 trials_used=trials_used,
                 exclude_patterns=applied_excludes,
+                exclusion_fallback_reason=exclusion_fallback_reason,
                 emit_pause=True,
             )
             miss_streak = 0
@@ -2618,7 +2743,11 @@ class EvalLoopController:
                 stop_reason = "max_total_trials"
                 break
             if not queue_cands:
-                stop_reason = "exhausted"
+                stop_reason = (
+                    "exclusion_work_limit"
+                    if exclusion_fallback_reason is not None
+                    else "exhausted"
+                )
                 break
             if not self._can_fund_tuning_trial():
                 stop_reason = "cost_ceiling"
@@ -2636,11 +2765,16 @@ class EvalLoopController:
                     baseline_key=baseline_key,
                     trials_used=trials_used,
                     exclude_patterns=applied_excludes,
+                    exclusion_fallback_reason=exclusion_fallback_reason,
                     emit_pause=True,
                 )
                 miss_streak = 0
                 if not queue_cands:
-                    stop_reason = "exhausted"
+                    stop_reason = (
+                        "exclusion_work_limit"
+                        if exclusion_fallback_reason is not None
+                        else "exhausted"
+                    )
                     break
 
         effective_search_space = (
@@ -2664,10 +2798,11 @@ class EvalLoopController:
             "incumbent_id": incumbent.source_id,
         }
         if plan_active:
-            final_stop_payload["excluded_tuples"] = excluded_count
-            if excluded_count is None:
-                final_stop_payload["search_space_excluded"] = None
-                final_stop_payload["excluded_tuples_reason"] = excluded_reason
+            final_stop_payload.update(
+                self._excluded_tuple_fields(excluded_count, excluded_reason)
+            )
+        if exclusion_fallback_reason is not None:
+            final_stop_payload["fallback_reason"] = exclusion_fallback_reason
         self.store.append("loop_stop", final_stop_payload)
         return incumbent
 
@@ -2683,6 +2818,7 @@ class EvalLoopController:
         baseline_key: str,
         trials_used: int,
         exclude_patterns: list[dict[str, Any]] | None = None,
+        exclusion_fallback_reason: str | None = None,
         emit_pause: bool = True,
     ) -> list[CombinationCandidate]:
         loop_id = "combination"
@@ -2746,22 +2882,22 @@ class EvalLoopController:
             )
         parent_rev = self._plan_revision
         self._plan_revision += 1
-        self.store.append(
-            "replan",
-            {
-                "revision": self._plan_revision,
-                "parent_revision": parent_rev,
-                "affected_loop": loop_id,
-                "pause_index": pause_index,
-                "candidates": [c.config for c in new_cands],
-                "council_mode": adv.council_mode,
-                "critiques": adv.critiques,
-                "consolidation": adv.consolidation,
-                "adopted": adopted,
-                "declined": declined,
-                "unavailable_reason": adv.unavailable_reason,
-            },
-        )
+        replan_payload: dict[str, Any] = {
+            "revision": self._plan_revision,
+            "parent_revision": parent_rev,
+            "affected_loop": loop_id,
+            "pause_index": pause_index,
+            "candidates": [c.config for c in new_cands],
+            "council_mode": adv.council_mode,
+            "critiques": adv.critiques,
+            "consolidation": adv.consolidation,
+            "adopted": adopted,
+            "declined": declined,
+            "unavailable_reason": adv.unavailable_reason,
+        }
+        if exclusion_fallback_reason is not None:
+            replan_payload["exclusion_fallback_reason"] = exclusion_fallback_reason
+        self.store.append("replan", replan_payload)
         return new_cands
 
     def _run_holdout_validation(

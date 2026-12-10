@@ -660,6 +660,11 @@ def count_excluded_combination_tuples(
     return result
 
 
+def within_cost_limit(value: float, limit: float) -> bool:
+    """Return True if value is within limit allowing a 1e-9 relative tolerance."""
+    return math.isfinite(value) and math.isfinite(limit) and (value - limit) <= abs(limit) * 1e-9
+
+
 def iter_planned_combination_tuples(
     shortlists: dict[str, list[ShortlistEntry]],
     lever_names: list[str],
@@ -667,10 +672,13 @@ def iter_planned_combination_tuples(
     *,
     explicit_order: list[CombinationCandidate] | None = None,
     exclude_patterns: list[dict[str, Any]] | None = None,
+    max_consecutive_excluded: int | None = None,
+    walk_state: dict[str, Any] | None = None,
 ) -> Iterator[CombinationCandidate]:
     """Lazily yield explicit_order tuples first, then default order, skipping excludes and duplicates."""
     patterns = exclude_patterns or []
     seen_keys: set[str] = {canonical_json(baseline_config)}
+    consecutive_excluded = 0
 
     if explicit_order:
         for cand in explicit_order:
@@ -678,7 +686,17 @@ def iter_planned_combination_tuples(
             if cfg_key in seen_keys:
                 continue
             if patterns and is_excluded_config(cand.config, patterns):
+                consecutive_excluded += 1
+                if (
+                    max_consecutive_excluded is not None
+                    and consecutive_excluded >= max_consecutive_excluded
+                ):
+                    if walk_state is not None:
+                        walk_state["exclusion_limit_hit"] = True
+                        walk_state["consecutive_excluded"] = consecutive_excluded
+                    return
                 continue
+            consecutive_excluded = 0
             seen_keys.add(cfg_key)
             yield cand
 
@@ -687,6 +705,16 @@ def iter_planned_combination_tuples(
         if cfg_key in seen_keys:
             continue
         if patterns and is_excluded_config(cand.config, patterns):
+            consecutive_excluded += 1
+            if (
+                max_consecutive_excluded is not None
+                and consecutive_excluded >= max_consecutive_excluded
+            ):
+                if walk_state is not None:
+                    walk_state["exclusion_limit_hit"] = True
+                    walk_state["consecutive_excluded"] = consecutive_excluded
+                return
             continue
+        consecutive_excluded = 0
         seen_keys.add(cfg_key)
         yield cand

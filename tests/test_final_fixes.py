@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 import eval_loop.controller as controller_mod
+import eval_loop.filelock as filelock_mod
 from eval_loop.__main__ import main as cli_main
 from eval_loop.advisor import Advisor
 from eval_loop.controller import (
@@ -337,14 +338,16 @@ class TestFinalFixes(unittest.TestCase):
             self.assertEqual(len(buf.getvalue().strip().splitlines()), 1)
             self.assertEqual(events_path.read_bytes(), raw_with_partial)
 
-            # Part 2: EventStore.__init__ truncates a partial last line.
+            # Part 2: EventStore.__init__ defers tail repair until repair_tail() is called.
             store1 = EventStore(ro_dir)
             self.assertEqual(len(store1.events), 1)
+            self.assertEqual(events_path.read_bytes(), raw_with_partial)
+            store1.repair_tail()
             repaired_bytes = events_path.read_bytes()
             self.assertTrue(repaired_bytes.endswith(b"\n"))
             self.assertEqual(len(repaired_bytes.splitlines()), 1)
 
-            # Part 3: EventStore.__init__ adds a missing trailing newline after a complete object.
+            # Part 3: EventStore.append() adds a missing trailing newline after a complete object.
             no_nl_dir = tmp_path / "no_nl_run"
             no_nl_dir.mkdir()
             no_nl_path = no_nl_dir / "events.jsonl"
@@ -356,8 +359,9 @@ class TestFinalFixes(unittest.TestCase):
             self.assertEqual(no_nl_path.read_bytes(), no_nl_bytes)
 
             store2 = EventStore(no_nl_dir)
-            self.assertTrue(no_nl_path.read_bytes().endswith(b"\n"))
+            self.assertEqual(no_nl_path.read_bytes(), no_nl_bytes)
             store2.append("report", {"decision": "retain_baseline", "reason": "test"})
+            self.assertTrue(no_nl_path.read_bytes().endswith(b"\n"))
             all_events = read_events(no_nl_path)
             self.assertEqual(len(all_events), 2)
             self.assertEqual(all_events[1]["seq"], 2)
@@ -575,7 +579,7 @@ class TestFinalFixes(unittest.TestCase):
         )
         self.assertEqual(included_exact, ["A", "B"])
 
-    def test_f9_corrupt_history_fails_closed_and_missing_fcntl_records_lock_none(self) -> None:
+    def test_f9_corrupt_history_fails_closed_and_missing_lock_modules_fail_closed(self) -> None:
         scenario = _two_lever_scenario()
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -590,20 +594,20 @@ class TestFinalFixes(unittest.TestCase):
                         decl_bad, Advisor(mode="unavailable"), tmp_path / "run_bad_hist"
                     ).run()
 
-            # Missing fcntl records "lock": "none" in holdout_open history_scope.
+            # Missing fcntl and msvcrt fails closed with DeclarationError.
             good_hist = tmp_path / "good-history.jsonl"
             decl_nolock = load_declaration(
                 _base_decl(tmp_path, holdout_history_path=str(good_hist))
             )
             run_nolock = tmp_path / "run_nolock"
             with oracle_harness.use_scenario(scenario):
-                with mock.patch.object(controller_mod, "fcntl", None):
-                    EvalLoopController(decl_nolock, Advisor(mode="unavailable"), run_nolock).run()
-
-            events = read_events(run_nolock / "events.jsonl")
-            ho = next(e for e in events if e["type"] == "holdout_open")
-            self.assertIsInstance(ho["history_scope"], dict)
-            self.assertEqual(ho["history_scope"]["lock"], "none")
+                with (
+                    mock.patch.object(filelock_mod, "fcntl", None),
+                    mock.patch.object(filelock_mod, "msvcrt", None),
+                ):
+                    with self.assertRaises(DeclarationError):
+                        EvalLoopController(decl_nolock, Advisor(mode="unavailable"), run_nolock).run()
+            self.assertFalse(good_hist.exists())
 
     def test_f10_coverage_divides_by_search_space_minus_excluded(self) -> None:
         scenario = _two_lever_scenario()

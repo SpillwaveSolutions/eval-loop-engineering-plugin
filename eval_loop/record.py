@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as dt
 import hashlib
@@ -10,8 +11,9 @@ import os
 import re
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
+from .filelock import locked_file
 from .rules import canonical_json
 
 SCHEMA_VERSION = "1.0"
@@ -62,20 +64,26 @@ class EventStore:
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.events_path = self.run_dir / "events.jsonl"
+        self.lock_path = self.run_dir / "events.jsonl.lock"
         self.events: list[dict[str, Any]] = []
+        self._pending_truncate_offset: int | None = None
+        self._pending_trailing_newline: bool = False
+        self._pending_repair_size: int | None = None
+        self._pending_tail_bytes: bytes | None = None
 
         if self.events_path.exists():
-            events, truncate_offset, needs_trailing_newline = _scan_events_file(self.events_path)
-            if truncate_offset is not None:
-                with self.events_path.open("r+b") as wf:
-                    wf.truncate(truncate_offset)
-                    wf.flush()
-                    os.fsync(wf.fileno())
-            elif needs_trailing_newline:
-                with self.events_path.open("ab") as wf:
-                    wf.write(b"\n")
-                    wf.flush()
-                    os.fsync(wf.fileno())
+            (
+                events,
+                truncate_offset,
+                needs_trailing_newline,
+                partial_tail_bytes,
+                scanned_size,
+            ) = _scan_events_file(self.events_path)
+            self._pending_truncate_offset = truncate_offset
+            self._pending_trailing_newline = needs_trailing_newline
+            if truncate_offset is not None or needs_trailing_newline:
+                self._pending_repair_size = scanned_size
+                self._pending_tail_bytes = partial_tail_bytes
             self.events = events
             if self.events:
                 self.run_id = str(self.events[0]["run_id"])
@@ -87,38 +95,95 @@ class EventStore:
             self.run_id = run_id or str(uuid.uuid4())
             self._next_seq = 1
 
+    @contextlib.contextmanager
+    def _locked_events_file(self) -> Iterator[BinaryIO]:
+        """Hold an exclusive lock on the sidecar file and open events.jsonl in 'a+b' mode."""
+        with locked_file(self.lock_path, "event log"):
+            with self.events_path.open("a+b") as wf:
+                yield wf
+
+    def _repair_tail_locked(self, wf: BinaryIO) -> None:
+        """Apply pending tail repair while holding the exclusive lock on wf."""
+        if self._pending_truncate_offset is None and not self._pending_trailing_newline:
+            return
+        fd = wf.fileno()
+        current_size = os.fstat(fd).st_size
+        if self._pending_repair_size is not None and current_size != self._pending_repair_size:
+            raise ValueError("events.jsonl changed since it was opened; reopen the run")
+        if self._pending_truncate_offset is not None:
+            wf.seek(self._pending_truncate_offset)
+            current_tail = wf.read()
+            if current_tail != self._pending_tail_bytes:
+                raise ValueError("events.jsonl changed since it was opened; reopen the run")
+            wf.truncate(self._pending_truncate_offset)
+            wf.flush()
+            os.fsync(fd)
+            self._pending_truncate_offset = None
+            self._pending_trailing_newline = False
+            self._pending_repair_size = None
+            self._pending_tail_bytes = None
+        elif self._pending_trailing_newline:
+            if current_size == 0:
+                raise ValueError("events.jsonl changed since it was opened; reopen the run")
+            wf.seek(current_size - 1)
+            last_byte = wf.read(1)
+            if last_byte == b"\n":
+                raise ValueError("events.jsonl changed since it was opened; reopen the run")
+            wf.seek(0, os.SEEK_END)
+            wf.write(b"\n")
+            wf.flush()
+            os.fsync(fd)
+            self._pending_trailing_newline = False
+            self._pending_repair_size = None
+            self._pending_tail_bytes = None
+
+    def repair_tail(self) -> None:
+        """Apply any pending tail truncation or trailing newline repair."""
+        if self._pending_truncate_offset is None and not self._pending_trailing_newline:
+            return
+        if not self.events_path.exists():
+            raise ValueError("events.jsonl changed since it was opened; reopen the run")
+        with self._locked_events_file() as wf:
+            self._repair_tail_locked(wf)
+
     def append(self, event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Append a single versioned event and flush to disk."""
         if event_type not in VALID_EVENT_TYPES:
             raise ValueError(f"Unknown event type: {event_type!r}")
-        event: dict[str, Any] = {
-            "schema_version": SCHEMA_VERSION,
-            "run_id": self.run_id,
-            "seq": self._next_seq,
-            "type": event_type,
-            "time": utc_now_iso(),
-        }
-        event.update(payload)
-        self._next_seq += 1
-
-        line = json.dumps(event, sort_keys=True, ensure_ascii=False)
-        with self.events_path.open("a", encoding="utf-8") as f:
-            f.write(line + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        self.events.append(event)
+        if (
+            self._pending_truncate_offset is not None or self._pending_trailing_newline
+        ) and not self.events_path.exists():
+            raise ValueError("events.jsonl changed since it was opened; reopen the run")
+        with self._locked_events_file() as wf:
+            self._repair_tail_locked(wf)
+            event: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "run_id": self.run_id,
+                "seq": self._next_seq,
+                "type": event_type,
+                "time": utc_now_iso(),
+            }
+            event.update(payload)
+            line = json.dumps(event, sort_keys=True, ensure_ascii=False)
+            wf.seek(0, os.SEEK_END)
+            wf.write((line + "\n").encode("utf-8"))
+            wf.flush()
+            os.fsync(wf.fileno())
+            self._next_seq += 1
+            self.events.append(event)
         return event
 
 
 def _scan_events_file(
     events_path: Path,
-) -> tuple[list[dict[str, Any]], int | None, bool]:
+) -> tuple[list[dict[str, Any]], int | None, bool, bytes | None, int]:
     """Scan JSONL events without mutating the file.
 
-    Returns (events, truncate_offset, needs_trailing_newline).
+    Returns (events, truncate_offset, needs_trailing_newline, partial_tail_bytes, scanned_size).
     """
     events: list[dict[str, Any]] = []
     truncate_offset: int | None = None
+    partial_tail_bytes: bytes | None = None
     last_raw_ended_with_newline = True
     saw_any_bytes = False
     with events_path.open("rb") as f:
@@ -137,6 +202,7 @@ def _scan_events_file(
             except UnicodeDecodeError as exc:
                 if not has_newline:
                     truncate_offset = offset
+                    partial_tail_bytes = raw_bytes
                     break
                 raise ValueError(
                     f"Invalid UTF-8 on line {line_no} of {events_path}: {exc}"
@@ -149,15 +215,19 @@ def _scan_events_file(
             except json.JSONDecodeError as exc:
                 if not has_newline:
                     truncate_offset = offset
+                    partial_tail_bytes = raw_bytes
                     break
                 raise ValueError(
                     f"Invalid JSON on line {line_no} of {events_path}: {exc}"
                 ) from exc
+            if not isinstance(obj, dict) or not isinstance(obj.get("type"), str) or not obj["type"]:
+                raise ValueError(f"events.jsonl line {line_no}: event has no type")
             events.append(obj)
+        scanned_size = f.tell()
     needs_trailing_newline = (
         truncate_offset is None and saw_any_bytes and not last_raw_ended_with_newline
     )
-    return events, truncate_offset, needs_trailing_newline
+    return events, truncate_offset, needs_trailing_newline, partial_tail_bytes, scanned_size
 
 
 def read_events(path: str | Path) -> list[dict[str, Any]]:
@@ -165,7 +235,7 @@ def read_events(path: str | Path) -> list[dict[str, Any]]:
 
     An incomplete trailing line without a newline is skipped.
     """
-    events, _, _ = _scan_events_file(Path(path))
+    events, _, _, _, _ = _scan_events_file(Path(path))
     return events
 
 
@@ -230,6 +300,7 @@ def _normalize_value(
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         is_declaration = top_level and obj.get("type") == "declaration"
+        is_holdout_open = top_level and obj.get("type") == "holdout_open"
         for k, v in obj.items():
             if top_level and k in _VOLATILE_KEYS:
                 continue
@@ -240,6 +311,14 @@ def _normalize_value(
                 and norm_v == "<HISTORY_DIR>/holdout-history.jsonl"
             ):
                 continue
+            if (
+                is_holdout_open
+                and k == "history_scope"
+                and isinstance(norm_v, dict)
+                and "scope" in norm_v
+                and norm_v.get("lock") in ("flock", "msvcrt")
+            ):
+                norm_v = norm_v["scope"]
             out[k] = norm_v
         return out
     if isinstance(obj, list):

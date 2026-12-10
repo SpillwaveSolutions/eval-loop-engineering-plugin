@@ -9,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from .rules import is_finite_number
+from .rules import is_finite_number, within_cost_limit
 
 
 class HarnessError(Exception):
@@ -51,7 +51,7 @@ def validate_repeat_output(
     if not is_finite_number(cost_raw) or float(cost_raw) < 0:
         raise HarnessError(f"Harness 'cost' must be a non-negative finite number: {cost_raw!r}")
     cost_val = float(cost_raw)
-    if max_cost_per_repeat is not None and cost_val > max_cost_per_repeat + 1e-12:
+    if max_cost_per_repeat is not None and not within_cost_limit(cost_val, max_cost_per_repeat):
         raise HarnessError(
             f"Harness 'cost' ({cost_val}) exceeds declared per-repeat bound ({max_cost_per_repeat})",
             charged_cost=cost_val,
