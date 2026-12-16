@@ -13,7 +13,7 @@ from .controller import (
     EvalLoopController,
     HoldoutIntegrityError,
     PreflightError,
-    _load_dataset_manifest,
+    load_case_units,
     load_declaration_file,
 )
 from .design import DesignError, assign_arm, sample_ratio_check
@@ -85,9 +85,10 @@ def _design_check(experiment: str) -> int:
     out: dict = {"experiment_design": design.to_payload()}
     needed = design.sample_size.required_units
     if design.assignment_method == "paired":
-        entries, _ = _load_dataset_manifest(decl.holdout_dataset_path)
-        out["holdout_case_count"] = len(entries)
-        out["powered"] = len(entries) >= needed
+        units = load_case_units(decl.holdout_dataset_path, design.assignment_unit)
+        out["holdout_case_count"] = len(units)
+        out["holdout_unit_count"] = len(set(units.values()))
+        out["powered"] = out["holdout_unit_count"] >= needed
         out["ready_to_run"] = out["powered"]
     else:
         out["powered"] = None
@@ -100,7 +101,8 @@ def _design_check(experiment: str) -> int:
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
     if design.assignment_method == "paired" and not out["powered"]:
         print(
-            f"Error: underpowered: holdout has {out['holdout_case_count']} cases, design needs {needed}",
+            f"Error: underpowered: holdout has {out['holdout_unit_count']} distinct "
+            f"{design.assignment_unit}s, design needs {needed}",
             file=sys.stderr,
         )
         return 2

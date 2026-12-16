@@ -7,7 +7,8 @@ Breaking: every experiment declaration needs an `experiment_design` block. Decla
 - Require a falsifiable hypothesis: treatment, control, expected direction of the single primary metric, and at least one secondary-metric constraint. The statement must name the primary metric and each constrained metric.
 - Require an assignment design: `paired` (every case under both arms with identical seeds) for offline runs, or `hash` by user or session for live experiments.
 - Compute the sample size from the minimum detectable effect, baseline, confidence and power, inflated by `llm_variance_factor` (default 1.5). Refuse a minimum detectable effect larger than `min_gain`, and refuse an underpowered holdout before any trial runs.
-- Add `results_check` to the `validation` event: power, a conservative z-test with p value and confidence interval, practical significance against `min_gain`, and each secondary constraint. The candidate is recommended only when every check passes.
+- Add `results_check` to the `validation` event: power, a test on observed paired differences per experimental unit (exact sign test for proportions, paired t-test for continuous metrics) with p value and confidence interval, practical significance against `min_gain`, and each secondary constraint. The candidate is recommended only when every check passes.
+- Harnesses report `per_case` scores on the holdout. Holdout manifests may give each case a `unit_id`; a `user` or `session` design counts distinct `unit_id`s for power and tests one averaged difference per unit.
 - Add `design` (check a design before running) and `assign` (deterministic per-user or per-session assignment with a sample ratio mismatch check) commands, and `eval_loop.design.assign_arm`.
 - `report.md` opens with the declared design and adds a "Reading the Result" section.
 - The demo declares a design, and its expected normalized record is regenerated.

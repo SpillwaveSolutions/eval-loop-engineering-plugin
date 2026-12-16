@@ -141,8 +141,16 @@ The controller enforces these rules:
 
 - **Hypothesis.** `statement`, `treatment` and `control` are required, and treatment and control must differ. The statement must name the primary metric and every constrained secondary metric. `expected_direction` (`increase` or `decrease`) must agree with `primary_metric.direction`. `secondary_constraints` must name at least one metric: `cost` (the harness cost of an evaluation) or a metric listed in `secondary_metrics`. Each constraint gives `better` (`lower` or `higher`) and `max_relative_degradation` (a fraction, `0.1` = 10%), `max_absolute_degradation` (metric units), or both.
 - **Primary metric.** `primary_metric` names one metric. It is pinned in the declaration and cannot change on resume, and neither can the design.
-- **Assignment.** `method` is `paired` or `hash`. In a `paired` design every unit (usually a `case`) runs under both treatment and control with identical seeds, so input mix cannot differ between arms. The offline `run` command uses `paired`. A `hash` design is for a live experiment: `unit` must be `user` or `session` so a person or conversation always sees the same arm, and `salt` is required. Route units with the `assign` command below. `treatment_share` defaults to `0.5`.
+- **Assignment.** `method` is `paired` or `hash`. In a `paired` design every holdout case runs under both treatment and control with identical seeds, so input mix cannot differ between arms. The offline `run` command uses `paired`. With `unit: "case"` each case is one unit. With `unit: "user"` or `"session"`, every holdout case needs a `unit_id` naming its user or session; power counts distinct `unit_id`s, and cases from one unit are averaged into one observation, so four cases from one user count as one user. A `unit_id` joins the holdout digest only when present. A `hash` design is for a live experiment: `unit` must be `user` or `session` so a person or conversation always sees the same arm, and `salt` is required. Route units with the `assign` command below. `treatment_share` defaults to `0.5`.
 - **Sample size.** `metric_type` is `proportion` (`baseline_value` strictly between 0 and 1, on the harness's scale) or `continuous` (`baseline_std` required). The per-arm size is the standard two-sided two-sample formula, multiplied by `llm_variance_factor` (default `1.5`, at least `1`). `minimum_detectable_effect` cannot exceed `min_gain`, or the experiment could not detect the smallest gain you would ship. A paired design needs that many holdout cases. A hash design needs the per-arm size divided by the smaller arm's share. Preflight refuses an underpowered holdout before any trial runs.
+
+Report per-case scores on the holdout so the test can use observed outcomes. Add `per_case` to the harness output, mapping every case ID in the dataset to that case's primary score for this seed:
+
+```json
+{"primary": 0.71, "per_case": {"case-001": 1.0, "case-002": 0.0}, "secondary": {"latency_ms": 48.0}, "guardrails": {"error_rate": 0.01}, "cost": 1.0}
+```
+
+`per_case` is optional during tuning. On the holdout, missing scores or IDs that do not match the holdout manifest block a win with reason `per-case scores not reported`.
 
 Check a design before running:
 
@@ -166,7 +174,7 @@ In Python, use `eval_loop.design.assign_arm(unit_id, salt, treatment_share)`.
 Statistical significance means the result is unlikely to be chance at this sample size. Whether it is large enough to matter is a separate question. After the holdout comparison the controller writes `results_check` on the `validation` event and a "Reading the Result" section in `report.md`. It recommends the candidate only when all of these hold:
 
 1. **Powered.** The holdout has at least the planned number of units.
-2. **Statistically significant.** The gain clears a two-sided z-test at the declared confidence. The test uses the planned variance and the LLM variance factor, and it ignores the variance the paired design removes, so it errs toward caution. The record shows the z value, p value and confidence interval.
+2. **Statistically significant.** The observed paired differences clear a two-sided test at the declared confidence. The controller takes each holdout case's treatment-minus-control difference (averaged over seeds), averages cases within each unit, and tests one difference per unit: the exact sign test (exact McNemar for 0/1 outcomes) for a `proportion` metric, and the paired t-test for a `continuous` one. The planned variance is used only for sizing. The record shows the test, p value, mean difference and confidence interval. This needs per-case scores from the harness (see below); without them the win is blocked.
 3. **Practically significant.** The gain is at least `min_gain`, the smallest change worth the cost of shipping and maintaining the new version.
 4. **No secondary metric degraded.** Every constraint holds on the holdout. A prompt that lifts task success but raises cost 30% is not a win if the budget says otherwise. A constrained metric the harness did not report blocks the win too.
 
@@ -512,7 +520,7 @@ How to read this event: on a fresh holdout, the frozen candidate scored `117.0` 
 ## Limitations
 
 - During tuning, the `gain >= min_gain` and `gain > spread` rule is a conservative, reproducible noise screen, not a significance test. The holdout decision adds the significance and secondary-metric checks in [Reading results without overclaiming](#reading-results-without-overclaiming).
-- The holdout z-test uses the declared variance, not per-case variance measured by the harness.
+- The holdout test treats units as independent. Cases that share a user or session are averaged into one unit only when the design declares that unit and the manifest gives `unit_id`s.
 - This repository contains synthetic datasets and synthetic expected results only.
 - Keep real datasets and generated runs in `runs/` or a private path outside the repository. Both `runs/` and `.eval-loop/` are listed in `.gitignore`.
 - Holdout prior-use checks cover only the configured local history file. Independent or missing history files cannot prove first use across machines.

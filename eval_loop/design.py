@@ -8,6 +8,7 @@ that states, before anything runs:
 2. How units are assigned to treatment and control, consistently per user or session.
 3. The sample size, computed from the minimum detectable effect, the baseline value,
    the confidence level and power, and inflated for LLM output variance.
+   The planned variance is used only for sizing; inference uses observed per-case data.
 
 After the holdout comparison, ``read_results`` answers the questions to ask before
 declaring a winner: is the effect statistically significant, is it large enough to
@@ -29,7 +30,7 @@ class DesignError(ValueError):
     """Raised when the experiment design is missing, vague, or underpowered."""
 
 
-ASSIGNMENT_UNITS = ("user", "session", "request", "case")
+ASSIGNMENT_UNITS = ("user", "session", "case")
 ASSIGNMENT_METHODS = ("paired", "hash")
 METRIC_TYPES = ("proportion", "continuous")
 DEFAULT_LLM_VARIANCE_FACTOR = 1.5
@@ -425,36 +426,167 @@ def _mean(values: list[float]) -> float:
     return sum(values) / len(values)
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for the regularized incomplete beta function (Lentz)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = tiny if abs(d) < tiny else d
+    d = 1.0 / d
+    h = d
+    for m in range(1, 400):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = tiny if abs(d) < tiny else d
+        c = 1.0 + aa / c
+        c = tiny if abs(c) < tiny else c
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = tiny if abs(d) < tiny else d
+        c = 1.0 + aa / c
+        c = tiny if abs(c) < tiny else c
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-14:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    ln_front = (
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    )
+    front = math.exp(ln_front)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return front * _betacf(a, b, x) / a
+    return 1.0 - front * _betacf(b, a, 1.0 - x) / b
+
+
+def t_two_sided_p(t: float, df: int) -> float:
+    """Two-sided p value of Student's t with ``df`` degrees of freedom."""
+    if not math.isfinite(t):
+        return 0.0
+    return _reg_inc_beta(df / 2.0, 0.5, df / (df + t * t))
+
+
+def t_critical(confidence: float, df: int) -> float:
+    """Two-sided critical value of Student's t, by bisection on ``t_two_sided_p``."""
+    alpha = 1.0 - confidence
+    lo, hi = 0.0, 1e3
+    for _ in range(200):
+        mid = (lo + hi) / 2.0
+        if t_two_sided_p(mid, df) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2.0
+
+
+def sign_test_two_sided_p(wins: int, losses: int) -> float:
+    """Exact two-sided sign test (exact McNemar for binary outcomes); ties are dropped."""
+    m = wins + losses
+    if m == 0:
+        return 1.0
+    k = min(wins, losses)
+    log_half_m = -m * math.log(2.0)
+    tail = 0.0
+    for i in range(k + 1):
+        tail += math.exp(
+            math.lgamma(m + 1) - math.lgamma(i + 1) - math.lgamma(m - i + 1) + log_half_m
+        )
+    return min(1.0, 2.0 * tail)
+
+
+def paired_test(per_case_deltas: list[float], metric_type: str, confidence: float) -> dict[str, Any]:
+    """Test oriented per-unit paired differences (positive = treatment better).
+
+    Proportion metrics use the exact sign test on the units that differ, which is the exact
+    McNemar test when each unit is a 0/1 outcome. Continuous metrics use the paired t-test.
+    Both read the observed variance, not the variance assumed when planning.
+    """
+    n = len(per_case_deltas)
+    alpha = 1.0 - confidence
+    mean_d = _mean(per_case_deltas) if n else 0.0
+    sd = (
+        math.sqrt(sum((d - mean_d) ** 2 for d in per_case_deltas) / (n - 1)) if n > 1 else 0.0
+    )
+    se = sd / math.sqrt(n) if n > 1 else math.inf
+    ci: list[float] | None = None
+    if n > 1:
+        tc = t_critical(confidence, n - 1)
+        ci = [mean_d - tc * se, mean_d + tc * se]
+    if metric_type == "proportion":
+        wins = sum(1 for d in per_case_deltas if d > 0)
+        losses = sum(1 for d in per_case_deltas if d < 0)
+        p_value = sign_test_two_sided_p(wins, losses)
+        out: dict[str, Any] = {"test": "exact_sign_test", "wins": wins, "losses": losses}
+        stat = None
+    else:
+        out = {"test": "paired_t_test"}
+        if n < 2:
+            stat, p_value = None, 1.0
+        elif sd == 0.0:
+            stat = None
+            p_value = 0.0 if mean_d != 0 else 1.0
+        else:
+            stat = mean_d / se
+            p_value = t_two_sided_p(stat, n - 1)
+    out.update(
+        {
+            "n_units": n,
+            "mean_difference": mean_d,
+            "sd_difference": sd,
+            "standard_error": se if math.isfinite(se) else None,
+            "t": stat,
+            "p_value": p_value,
+            "confidence_interval": ci,
+            "statistically_significant": bool(n > 0 and mean_d > 0 and p_value < alpha),
+        }
+    )
+    return out
+
+
 def read_results(
     design: dict[str, Any],
     *,
+    per_case_deltas: list[float] | None,
     gain: float,
     min_gain: float,
-    n_units: int,
     baseline_secondary: dict[str, float | None],
     candidate_secondary: dict[str, float | None],
+    per_case_problem: str | None = None,
 ) -> dict[str, Any]:
     """Answer the questions to ask before declaring a winner.
 
     ``design`` is the recorded design payload, so the report can be regenerated from
-    the event record alone. ``gain`` is oriented (positive = better).
+    the event record alone. ``per_case_deltas`` holds one oriented treatment-minus-control
+    difference per holdout case (mean over seeds); ``None`` means the harness did not
+    report usable per-case scores, and the win is blocked. ``gain`` is the oriented
+    seed-level gain used for practical significance.
     """
     ss = design["sample_size"]
     hyp = design["hypothesis"]
-    z_a = _z(1.0 - (1.0 - float(ss["confidence"])) / 2.0)
-    factor = float(ss["llm_variance_factor"])
-    if ss["metric_type"] == "continuous":
-        var = float(ss["baseline_std"]) ** 2
+    confidence = float(ss["confidence"])
+    if per_case_deltas is None:
+        test: dict[str, Any] = {
+            "test": None,
+            "n_units": 0,
+            "p_value": None,
+            "confidence_interval": None,
+            "statistically_significant": False,
+        }
     else:
-        p = float(ss["baseline_value"])
-        var = p * (1.0 - p)
-    n = max(int(n_units), 1)
-    # Conservative: treats arms as independent (ignores the variance a paired design removes)
-    # and keeps the planned LLM variance inflation.
-    se = math.sqrt(2.0 * var * factor / n)
-    z_stat = gain / se if se > 0 else math.inf
-    p_value = 2.0 * (1.0 - NormalDist().cdf(abs(z_stat))) if math.isfinite(z_stat) else 0.0
-    statistically_significant = z_stat >= z_a
+        test = paired_test(per_case_deltas, ss["metric_type"], confidence)
+    n = int(test["n_units"])
+    statistically_significant = bool(test["statistically_significant"])
     practically_significant = gain >= min_gain
     powered = n >= int(ss["required_units"])
 
@@ -498,14 +630,11 @@ def read_results(
 
     degraded = [r["metric"] for r in secondary_checks if r["status"] == "degraded"]
     unmeasured = [r["metric"] for r in secondary_checks if r["status"] == "unmeasured"]
-    supported = (
-        statistically_significant
-        and practically_significant
-        and powered
-        and not degraded
-        and not unmeasured
-    )
-    if not powered:
+    if per_case_deltas is None:
+        failure: str | None = "per-case scores not reported" + (
+            f": {per_case_problem}" if per_case_problem else ""
+        )
+    elif not powered:
         failure = "underpowered"
     elif not statistically_significant:
         failure = "not statistically significant"
@@ -517,22 +646,23 @@ def read_results(
         failure = "secondary metric not measured: " + ", ".join(unmeasured)
     else:
         failure = None
-    return _rounded({
-        "hypothesis_supported": supported,
-        "failed_check": failure,
-        "n_units": n,
-        "required_units": int(ss["required_units"]),
-        "powered": powered,
-        "standard_error": se,
-        "z": z_stat if math.isfinite(z_stat) else None,
-        "p_value": p_value,
-        "confidence": float(ss["confidence"]),
-        "confidence_interval": [gain - z_a * se, gain + z_a * se],
-        "statistically_significant": statistically_significant,
-        "practically_significant": practically_significant,
-        "min_gain": min_gain,
-        "secondary_checks": secondary_checks,
-    })
+    out = dict(test)
+    out.update(
+        {
+            "hypothesis_supported": failure is None,
+            "failed_check": failure,
+            "n_units": n,
+            "required_units": int(ss["required_units"]),
+            "powered": powered,
+            "confidence": confidence,
+            "statistically_significant": statistically_significant,
+            "practically_significant": practically_significant,
+            "gain": gain,
+            "min_gain": min_gain,
+            "secondary_checks": secondary_checks,
+        }
+    )
+    return _rounded(out)
 
 
 def _rounded(obj: Any) -> Any:

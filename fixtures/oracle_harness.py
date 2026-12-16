@@ -133,12 +133,29 @@ def evaluate_with_scenario(request: dict[str, Any], scenario: dict[str, Any]) ->
     if "error" in result and result["error"]:
         raise RuntimeError(str(result["error"]))
 
-    return {
+    output = {
         "primary": result["primary"],
         "secondary": result.get("secondary", {}),
         "guardrails": result.get("guardrails", {}),
         "cost": result.get("cost", 0.0),
     }
+    if scenario.get("emit_per_case"):
+        output["per_case"] = _synthetic_per_case(request, float(result["primary"]))
+    return output
+
+
+def _synthetic_per_case(request: dict[str, Any], primary: float) -> dict[str, float]:
+    """Spread the primary score over the dataset's cases with fixed offsets that sum to zero.
+
+    The offsets depend only on case order, so paired per-case differences equal the
+    difference in primary scores. That keeps the demo deterministic across hosts.
+    """
+    path = Path(request["dataset"]["path"])
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    cases = raw["cases"] if isinstance(raw, dict) else raw
+    ids = [c["id"] for c in cases]
+    mid = (len(ids) - 1) / 2.0
+    return {cid: primary + 0.25 * (i - mid) for i, cid in enumerate(ids)}
 
 
 def evaluate(request: dict[str, Any]) -> dict[str, Any]:

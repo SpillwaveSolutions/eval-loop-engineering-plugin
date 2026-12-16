@@ -169,9 +169,9 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
     design = decl.get("experiment_design")
     if design:
         limitations.append(
-            "Holdout significance is a conservative two-sample z-test using the planned variance "
-            "(baseline_std, or p(1-p) for a proportion) times the LLM variance factor; it ignores "
-            "the variance the paired design removes and treats seeds as repeats, not new units."
+            "Holdout significance uses observed paired differences, one per experimental unit "
+            "(seeds averaged, cases averaged within a user or session): the exact sign test for "
+            "a proportion metric and the paired t-test for a continuous one."
         )
     elif decl:
         limitations.append(
@@ -439,8 +439,8 @@ def render_report_markdown(data: dict[str, Any]) -> str:
         ci = rc.get("confidence_interval") or [None, None]
         lines.append(
             f"- Statistically significant: `{rc['statistically_significant']}` "
-            f"(z={rc.get('z')}, p={rc.get('p_value')}, {rc['confidence']:.0%} CI "
-            f"[{ci[0]}, {ci[1]}])"
+            f"({rc.get('test')}, p={rc.get('p_value')}, mean difference "
+            f"{rc.get('mean_difference')}, {rc['confidence']:.0%} CI [{ci[0]}, {ci[1]}])"
         )
         lines.append(
             f"- Practically significant: `{rc['practically_significant']}` "

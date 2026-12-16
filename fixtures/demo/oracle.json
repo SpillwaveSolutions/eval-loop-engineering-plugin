@@ -1,5 +1,6 @@
 {
   "description": "Shipped demo oracle scenario: two independent levers, 3 consecutive misses at lever A trials 6-8 with replan, unchanged 10-trial cap, combination interaction where joint rank-one loses to (A5, B1), and fresh holdout confirmation.",
+  "emit_per_case": true,
   "default": {
     "primary": 100.0,
     "secondary": {"latency_ms": 50.0},

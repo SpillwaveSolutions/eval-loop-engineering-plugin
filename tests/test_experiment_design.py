@@ -111,9 +111,52 @@ class TestHypothesisIsRequired(unittest.TestCase):
 
 
 class TestAssignment(unittest.TestCase):
+    def _user_unit_experiment(self, tmp: str, unit_ids: list[str]) -> Path:
+        decl = _demo()
+        decl["experiment_design"]["assignment"]["unit"] = "user"
+        holdout = json.loads((DEMO_DIR / "holdout.json").read_text(encoding="utf-8"))
+        for case, uid in zip(holdout["cases"], unit_ids):
+            case["unit_id"] = uid
+        (Path(tmp) / "holdout.json").write_text(json.dumps(holdout), encoding="utf-8")
+        decl["tuning_dataset"] = str(DEMO_DIR / decl["tuning_dataset"])
+        decl["holdout_dataset"] = str(Path(tmp) / "holdout.json")
+        exp = Path(tmp) / "exp.json"
+        exp.write_text(json.dumps(decl), encoding="utf-8")
+        return exp
+
+    def test_user_unit_counts_distinct_users_not_cases(self) -> None:
+        # Review finding on #464: four cases from one user are one user, not four units.
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = self._user_unit_experiment(tmp, ["user-1"] * 4)
+            proc = _run_cli("design", "--experiment", str(exp))
+            self.assertEqual(proc.returncode, 2)
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["holdout_case_count"], 4)
+            self.assertEqual(out["holdout_unit_count"], 1)
+            self.assertFalse(out["powered"])
+            run = _run_cli("run", "--experiment", str(exp), "--run-dir", str(Path(tmp) / "r"))
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("1 distinct users (4 cases)", run.stderr)
+
+    def test_user_unit_needs_unit_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = self._user_unit_experiment(tmp, [])
+            proc = _run_cli("design", "--experiment", str(exp))
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("needs a unit_id", proc.stderr)
+
+    def test_user_unit_with_four_users_runs_and_tests_per_user(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = self._user_unit_experiment(tmp, ["u1", "u2", "u3", "u4"])
+            run = _run_cli("run", "--experiment", str(exp), "--run-dir", str(Path(tmp) / "r"))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            report = json.loads((Path(tmp) / "r" / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["results_check"]["n_units"], 4)
+            self.assertEqual(report["decision"], "recommend_candidate")
+
     def test_hash_assignment_must_be_per_user_or_session(self) -> None:
         with self.assertRaisesRegex(DesignError, "unit 'user' or 'session'"):
-            _load(_design(assignment__unit="request", assignment__method="hash"))
+            _load(_design(assignment__unit="case", assignment__method="hash", assignment__salt="s"))
 
     def test_hash_assignment_needs_salt(self) -> None:
         with self.assertRaisesRegex(DesignError, "salt must be"):
@@ -229,52 +272,107 @@ class TestSampleSize(unittest.TestCase):
 
 
 class TestReadingResults(unittest.TestCase):
+    SEC = {"latency_ms": 50.0, "cost": 3.0}
+
     def _payload(self, **ss) -> dict:
         p = _load(_design()).to_payload()
         p["sample_size"].update(ss)
         return p
 
-    def test_not_statistically_significant(self) -> None:
+    def test_sam_discordant_pairs_are_not_significant(self) -> None:
+        # Review finding on #464: 100 discordant pairs, 60 treatment wins and 40 control wins.
+        # The exact two-sided paired (McNemar) p value is 0.0569, so this is not a win at 95%.
+        deltas = [1.0] * 60 + [-1.0] * 40 + [0.0] * 300
         rc = read_results(
-            self._payload(baseline_std=4.0, required_units=4),
+            self._payload(metric_type="proportion", required_units=4),
+            per_case_deltas=deltas,
+            gain=0.05,
+            min_gain=0.02,
+            baseline_secondary=self.SEC,
+            candidate_secondary=self.SEC,
+        )
+        self.assertEqual(rc["test"], "exact_sign_test")
+        self.assertAlmostEqual(rc["p_value"], 0.05689, places=4)
+        self.assertFalse(rc["statistically_significant"])
+        self.assertEqual(rc["failed_check"], "not statistically significant")
+
+    def test_sign_test_passes_a_clear_win(self) -> None:
+        deltas = [1.0] * 75 + [-1.0] * 25
+        rc = read_results(
+            self._payload(metric_type="proportion", required_units=4),
+            per_case_deltas=deltas,
+            gain=0.5,
+            min_gain=0.02,
+            baseline_secondary=self.SEC,
+            candidate_secondary=self.SEC,
+        )
+        self.assertTrue(rc["statistically_significant"])
+        self.assertTrue(rc["hypothesis_supported"])
+
+    def test_paired_t_uses_observed_variance(self) -> None:
+        # Mean 2.5 but noisy differences: the planned baseline_std (0.8) would call this a win.
+        deltas = [12.0, -7.0, 10.0, -5.0]
+        rc = read_results(
+            self._payload(required_units=4),
+            per_case_deltas=deltas,
             gain=2.5,
             min_gain=2.0,
-            n_units=4,
-            baseline_secondary={"latency_ms": 50.0, "cost": 3.0},
-            candidate_secondary={"latency_ms": 50.0, "cost": 3.0},
+            baseline_secondary=self.SEC,
+            candidate_secondary=self.SEC,
         )
-        self.assertFalse(rc["statistically_significant"])
-        self.assertFalse(rc["hypothesis_supported"])
+        self.assertEqual(rc["test"], "paired_t_test")
+        self.assertGreater(rc["p_value"], 0.5)
         self.assertEqual(rc["failed_check"], "not statistically significant")
+
+    def test_t_distribution_matches_known_values(self) -> None:
+        from eval_loop.design import t_critical, t_two_sided_p
+
+        self.assertAlmostEqual(t_critical(0.95, 3), 3.182446, places=4)
+        self.assertAlmostEqual(t_critical(0.95, 30), 2.042272, places=4)
+        self.assertAlmostEqual(t_two_sided_p(2.0, 10), 0.073388, places=4)
 
     def test_significant_but_too_small_to_matter(self) -> None:
         rc = read_results(
             self._payload(required_units=4),
+            per_case_deltas=[1.5 + 0.01 * (i % 3) for i in range(400)],
             gain=1.5,
             min_gain=2.0,
-            n_units=400,
-            baseline_secondary={"latency_ms": 50.0, "cost": 3.0},
-            candidate_secondary={"latency_ms": 50.0, "cost": 3.0},
+            baseline_secondary=self.SEC,
+            candidate_secondary=self.SEC,
         )
         self.assertTrue(rc["statistically_significant"])
         self.assertFalse(rc["practically_significant"])
         self.assertEqual(rc["failed_check"], "not practically significant")
 
-    def test_secondary_degradation_and_missing_metric_block_a_win(self) -> None:
+    def test_missing_per_case_scores_block_a_win(self) -> None:
         rc = read_results(
             self._payload(),
+            per_case_deltas=None,
+            per_case_problem="control seed 1 has no per_case scores",
             gain=10.0,
             min_gain=2.0,
-            n_units=4,
+            baseline_secondary=self.SEC,
+            candidate_secondary=self.SEC,
+        )
+        self.assertFalse(rc["hypothesis_supported"])
+        self.assertIn("per-case scores not reported", rc["failed_check"])
+
+    def test_secondary_degradation_and_missing_metric_block_a_win(self) -> None:
+        deltas = [10.0, 10.5, 9.5, 10.0]
+        rc = read_results(
+            self._payload(),
+            per_case_deltas=deltas,
+            gain=10.0,
+            min_gain=2.0,
             baseline_secondary={"latency_ms": 50.0, "cost": 3.0},
             candidate_secondary={"latency_ms": 50.0, "cost": 3.9},
         )
         self.assertEqual(rc["failed_check"], "secondary metric degraded: cost")
         rc = read_results(
             self._payload(),
+            per_case_deltas=deltas,
             gain=10.0,
             min_gain=2.0,
-            n_units=4,
             baseline_secondary={"latency_ms": None, "cost": 3.0},
             candidate_secondary={"latency_ms": 40.0, "cost": 3.0},
         )
