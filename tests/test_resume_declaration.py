@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 
 from eval_loop.advisor import Advisor
-from eval_loop.controller import DeclarationError, EvalLoopController, load_declaration
+from tests.legacy import load_declaration, with_design
+from eval_loop.controller import DeclarationError, EvalLoopController
 from fixtures import oracle_harness
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
@@ -98,7 +99,7 @@ class TestResumeDeclarationCheck(unittest.TestCase):
                     ]
                 }
             )
-            exp_path.write_text(json.dumps(decl_dict), encoding="utf-8")
+            exp_path.write_text(json.dumps(with_design(decl_dict)), encoding="utf-8")
 
             proc1 = subprocess.run(
                 [sys.executable, "-m", "eval_loop", "run", "--experiment", str(exp_path), "--run-dir", str(run_dir)],
@@ -111,7 +112,7 @@ class TestResumeDeclarationCheck(unittest.TestCase):
 
             # Mutate min_gain and rerun via CLI.
             decl_dict["min_gain"] = 5.0
-            exp_path.write_text(json.dumps(decl_dict), encoding="utf-8")
+            exp_path.write_text(json.dumps(with_design(decl_dict)), encoding="utf-8")
             proc2 = subprocess.run(
                 [sys.executable, "-m", "eval_loop", "run", "--experiment", str(exp_path), "--run-dir", str(run_dir)],
                 cwd=str(PLUGIN_ROOT),

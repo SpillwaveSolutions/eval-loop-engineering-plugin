@@ -17,11 +17,11 @@ import eval_loop.controller as controller_mod
 import eval_loop.filelock as filelock_mod
 from eval_loop.__main__ import main as cli_main
 from eval_loop.advisor import Advisor
+from tests.legacy import load_declaration
 from eval_loop.controller import (
     DeclarationError,
     EvalLoopController,
     HoldoutIntegrityError,
-    load_declaration,
 )
 from eval_loop.record import EventStore, read_events
 from eval_loop.rules import (

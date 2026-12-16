@@ -10,10 +10,10 @@ import unittest
 from pathlib import Path
 
 from eval_loop.advisor import Advisor, DeclarationError
+from tests.legacy import load_declaration
 from eval_loop.controller import (
     EvalLoopController,
     HoldoutIntegrityError,
-    load_declaration,
 )
 from fixtures import oracle_harness
 

@@ -19,11 +19,11 @@ import eval_loop.controller as controller_mod
 import eval_loop.filelock as filelock_mod
 from eval_loop.__main__ import main as cli_main
 from eval_loop.advisor import Advisor
+from tests.legacy import load_declaration, with_design
 from eval_loop.controller import (
     EvalLoopController,
     HoldoutIntegrityError,
     Measurement,
-    load_declaration,
 )
 from eval_loop.record import EventStore, read_events
 from eval_loop.report import generate_report_files
@@ -329,7 +329,7 @@ class TestItem3HistoryLockWithoutFcntl(unittest.TestCase):
             hist_path = tmp_path / "holdout-history.jsonl"
             exp_path = tmp_path / "exp.json"
             exp_path.write_text(
-                json.dumps(_base_decl(tmp_path, holdout_history_path=str(hist_path))),
+                json.dumps(with_design(_base_decl(tmp_path, holdout_history_path=str(hist_path)))),
                 encoding="utf-8",
             )
             run_dir = tmp_path / "run_no_lock"
@@ -547,7 +547,7 @@ class TestItem7TypelessEventLine(unittest.TestCase):
             exp_path = tmp_path / "exp.json"
             exp_path.write_text(
                 json.dumps(
-                    _base_decl(
+                    with_design(_base_decl(
                         tmp_path,
                         harness={
                             "command": [
@@ -556,7 +556,7 @@ class TestItem7TypelessEventLine(unittest.TestCase):
                                 str(SCENARIOS_DIR / "record.json"),
                             ]
                         },
-                    )
+                    ))
                 ),
                 encoding="utf-8",
             )
@@ -909,7 +909,7 @@ class TestReviewRound1(unittest.TestCase):
 
             exp_path = tmp_path / "exp.json"
             exp_path.write_text(
-                json.dumps(_base_decl(tmp_path, holdout_history_path=str(hist_path))),
+                json.dumps(with_design(_base_decl(tmp_path, holdout_history_path=str(hist_path)))),
                 encoding="utf-8",
             )
             run_dir = tmp_path / "run_msvcrt_busy"
@@ -1121,7 +1121,7 @@ class TestReviewRound2(unittest.TestCase):
 
             exp_path = tmp_path / "exp.json"
             exp_path.write_text(
-                json.dumps(_base_decl(tmp_path, holdout_history_path=str(hist_path))),
+                json.dumps(with_design(_base_decl(tmp_path, holdout_history_path=str(hist_path)))),
                 encoding="utf-8",
             )
             run_dir = tmp_path / "run_msvcrt_unlock_err"

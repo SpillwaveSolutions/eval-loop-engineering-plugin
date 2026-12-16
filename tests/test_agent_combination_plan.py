@@ -9,7 +9,8 @@ from pathlib import Path
 
 from eval_loop.__main__ import main as cli_main
 from eval_loop.advisor import Advisor
-from eval_loop.controller import DeclarationError, EvalLoopController, load_declaration
+from tests.legacy import load_declaration
+from eval_loop.controller import DeclarationError, EvalLoopController
 from eval_loop.record import format_normalized_jsonl, read_events
 from fixtures import oracle_harness
 

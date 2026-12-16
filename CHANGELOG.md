@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0
+
+Breaking: every experiment declaration needs an `experiment_design` block. Declarations and runs from 0.1.x without one are refused (exit code 2), and a 0.1.x run directory cannot be resumed.
+
+- Require a falsifiable hypothesis: treatment, control, expected direction of the single primary metric, and at least one secondary-metric constraint. The statement must name the primary metric and each constrained metric.
+- Require an assignment design: `paired` (every case under both arms with identical seeds) for offline runs, or `hash` by user or session for live experiments.
+- Compute the sample size from the minimum detectable effect, baseline, confidence and power, inflated by `llm_variance_factor` (default 1.5). Refuse a minimum detectable effect larger than `min_gain`, and refuse an underpowered holdout before any trial runs.
+- Add `results_check` to the `validation` event: power, a conservative z-test with p value and confidence interval, practical significance against `min_gain`, and each secondary constraint. The candidate is recommended only when every check passes.
+- Add `design` (check a design before running) and `assign` (deterministic per-user or per-session assignment with a sample ratio mismatch check) commands, and `eval_loop.design.assign_arm`.
+- `report.md` opens with the declared design and adds a "Reading the Result" section.
+- The demo declares a design, and its expected normalized record is regenerated.
+
 ## 0.1.1
 
 - Resumed combination searches replay the recorded `included_levers` lever set instead of recomputing default levers.

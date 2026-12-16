@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 from eval_loop.advisor import Advisor
-from eval_loop.controller import EvalLoopController, load_declaration
+from tests.legacy import load_declaration
+from eval_loop.controller import EvalLoopController
 from eval_loop.record import read_events
 from eval_loop.rules import ShortlistCandidate, rank_shortlist
 from fixtures import oracle_harness

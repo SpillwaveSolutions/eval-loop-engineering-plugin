@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -12,8 +13,10 @@ from .controller import (
     EvalLoopController,
     HoldoutIntegrityError,
     PreflightError,
+    _load_dataset_manifest,
     load_declaration_file,
 )
+from .design import DesignError, assign_arm, sample_ratio_check
 from .record import format_normalized_jsonl, read_events
 from .report import generate_report_files
 
@@ -51,7 +54,82 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_norm.add_argument("--run-dir", required=True, help="Run directory containing events.jsonl.")
 
+    p_design = sub.add_parser(
+        "design",
+        help="Check the experiment design (hypothesis, assignment, sample size) before running.",
+    )
+    p_design.add_argument("--experiment", required=True, help="Path to experiment declaration JSON.")
+
+    p_assign = sub.add_parser(
+        "assign",
+        help="Deterministically assign users or sessions to treatment or control.",
+    )
+    p_assign.add_argument("--salt", required=True, help="Experiment salt; a new salt reshuffles.")
+    p_assign.add_argument(
+        "--unit-id", action="append", default=[], help="User or session ID (repeatable)."
+    )
+    p_assign.add_argument(
+        "--ids-file", default=None, help="File with one user or session ID per line."
+    )
+    p_assign.add_argument(
+        "--treatment-share", type=float, default=0.5, help="Share of units sent to treatment."
+    )
+
     return parser
+
+
+def _design_check(experiment: str) -> int:
+    decl = load_declaration_file(experiment)
+    design = decl.design
+    assert design is not None
+    out: dict = {"experiment_design": design.to_payload()}
+    needed = design.sample_size.required_units
+    if design.assignment_method == "paired":
+        entries, _ = _load_dataset_manifest(decl.holdout_dataset_path)
+        out["holdout_case_count"] = len(entries)
+        out["powered"] = len(entries) >= needed
+        out["ready_to_run"] = out["powered"]
+    else:
+        out["powered"] = None
+        out["ready_to_run"] = False
+        out["note"] = (
+            f"Live hash-assigned experiment: collect at least {needed} {design.assignment_unit}s "
+            "in total, route each one with the 'assign' command, and read the result only "
+            "after the planned sample is reached. The offline 'run' command needs method 'paired'."
+        )
+    sys.stdout.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
+    if design.assignment_method == "paired" and not out["powered"]:
+        print(
+            f"Error: underpowered: holdout has {out['holdout_case_count']} cases, design needs {needed}",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
+
+
+def _assign(args: argparse.Namespace) -> int:
+    ids = list(args.unit_id)
+    if args.ids_file:
+        ids.extend(
+            line.strip()
+            for line in Path(args.ids_file).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        )
+    if not ids:
+        raise DesignError("pass at least one --unit-id or an --ids-file")
+    rows = [
+        {"unit_id": uid, "arm": assign_arm(uid, args.salt, args.treatment_share)}
+        for uid in dict.fromkeys(ids)
+    ]
+    t = sum(1 for r in rows if r["arm"] == "treatment")
+    out = {
+        "salt": args.salt,
+        "treatment_share": args.treatment_share,
+        "assignments": rows,
+        "sample_ratio_check": sample_ratio_check(t, len(rows) - t, args.treatment_share),
+    }
+    sys.stdout.write(json.dumps(out, indent=2) + "\n")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -69,6 +147,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
         return 0
+
+    if args.subcommand == "design":
+        try:
+            return _design_check(args.experiment)
+        except (DeclarationError, PreflightError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if args.subcommand == "assign":
+        try:
+            return _assign(args)
+        except (DesignError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
     if args.subcommand == "report":
         rd = Path(args.run_dir)

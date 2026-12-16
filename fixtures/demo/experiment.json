@@ -1,5 +1,38 @@
 {
   "experiment_id": "eval-loop-demo",
+  "experiment_design": {
+    "hypothesis": {
+      "statement": "Moving levers A and B off their baseline settings will increase accuracy_score by at least 2.0 points on the holdout without raising latency_ms by more than 5% or cost by more than 10%.",
+      "treatment": "Best frozen A and B settings found during tuning",
+      "control": "Baseline settings A0 and B0",
+      "expected_direction": "increase",
+      "secondary_constraints": [
+        {
+          "metric": "latency_ms",
+          "better": "lower",
+          "max_relative_degradation": 0.05
+        },
+        {
+          "metric": "cost",
+          "better": "lower",
+          "max_relative_degradation": 0.1
+        }
+      ]
+    },
+    "assignment": {
+      "unit": "case",
+      "method": "paired"
+    },
+    "sample_size": {
+      "metric_type": "continuous",
+      "baseline_value": 100.0,
+      "baseline_std": 0.8,
+      "minimum_detectable_effect": 2.0,
+      "confidence": 0.95,
+      "power": 0.8,
+      "llm_variance_factor": 1.5
+    }
+  },
   "primary_metric": {
     "name": "accuracy_score",
     "direction": "maximize"
@@ -14,7 +47,11 @@
   "secondary_metrics": [
     "latency_ms"
   ],
-  "seeds": [1, 2, 3],
+  "seeds": [
+    1,
+    2,
+    3
+  ],
   "baseline_config": {
     "A": "A0",
     "B": "B0"
@@ -23,13 +60,28 @@
     {
       "name": "A",
       "baseline": "A0",
-      "candidates": ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11"],
+      "candidates": [
+        "A1",
+        "A2",
+        "A3",
+        "A4",
+        "A5",
+        "A6",
+        "A7",
+        "A8",
+        "A9",
+        "A10",
+        "A11"
+      ],
       "hypothesis": "Tune lever A while holding lever B at B0 to improve accuracy_score."
     },
     {
       "name": "B",
       "baseline": "B0",
-      "candidates": ["B1", "B2"],
+      "candidates": [
+        "B1",
+        "B2"
+      ],
       "hypothesis": "Tune lever B while holding lever A at A0 to improve accuracy_score."
     }
   ],

@@ -19,6 +19,7 @@ from .advisor import (
     validate_combination_replan,
     validate_lever_replan,
 )
+from .design import DesignError, ExperimentDesign, load_design, mean_secondary, read_results
 from .filelock import lock_kind, locked_file
 from .harness import HarnessAdapter, HarnessError, RepeatResult
 from .record import EventStore, sha256_canonical, sha256_text, utc_now_iso
@@ -74,6 +75,7 @@ _DECLARATION_DIGEST_KEYS = (
     "holdout_digest",
     "holdout_history_path",
     "harness",
+    "experiment_design",
 )
 
 
@@ -122,6 +124,7 @@ class ExperimentDeclaration:
     scorer_revision: str
     harness_revision: str
     combination_min_influence_share: float = 0.25
+    design: ExperimentDesign | None = None
 
 
 @dataclass
@@ -168,8 +171,14 @@ def load_declaration(
     data: dict[str, Any],
     base_dir: Path | None = None,
     run_dir: str | Path | None = None,
+    *,
+    require_design: bool = True,
 ) -> ExperimentDeclaration:
-    """Validate and parse an experiment declaration dict."""
+    """Validate and parse an experiment declaration dict.
+
+    ``experiment_design`` (hypothesis, assignment, sample size) is required. Only the
+    legacy mechanics tests pass ``require_design=False``; the CLI and demo never do.
+    """
     if not isinstance(data, dict):
         raise DeclarationError("Experiment declaration must be a JSON object")
 
@@ -342,6 +351,19 @@ def load_declaration(
     else:
         history_path = None
 
+    design: ExperimentDesign | None = None
+    if require_design or data.get("experiment_design") is not None:
+        try:
+            design = load_design(
+                data.get("experiment_design"),
+                primary_metric_name=pm_name,
+                primary_direction=direction,
+                min_gain=min_gain_f,
+                secondary_metrics=list(secondary_raw),
+            )
+        except DesignError as exc:
+            raise DeclarationError(str(exc)) from exc
+
     return ExperimentDeclaration(
         experiment_id=str(data.get("experiment_id", "eval-loop-experiment")),
         primary_metric_name=pm_name,
@@ -366,6 +388,7 @@ def load_declaration(
         harness_spec=dict(harness_spec),
         scorer_revision=data["scorer_revision"],
         harness_revision=data["harness_revision"],
+        design=design,
     )
 
 
@@ -470,6 +493,26 @@ def run_preflight(decl: ExperimentDeclaration) -> dict[str, Any]:
         raise PreflightError(
             f"Tuning/holdout overlap detected by canonical content hash: {hash_overlap}"
         )
+
+    design = decl.design
+    if design is not None:
+        if design.assignment_method != "paired":
+            raise PreflightError(
+                "The controller runs offline paired comparisons: every holdout case is scored "
+                "under both treatment and control with identical seeds. Use assignment.method "
+                "'paired' here, and the 'assign' command to route users or sessions in a live "
+                "hash-assigned experiment"
+            )
+        needed = design.sample_size.required_units
+        if len(holdout_entries) < needed:
+            raise PreflightError(
+                f"Underpowered experiment: the holdout has {len(holdout_entries)} cases but the "
+                f"design needs at least {needed} to detect a "
+                f"{design.sample_size.minimum_detectable_effect} change at "
+                f"{design.sample_size.confidence:.0%} confidence and {design.sample_size.power:.0%} "
+                f"power (LLM variance factor {design.sample_size.llm_variance_factor}). Add "
+                "holdout cases or widen the minimum detectable effect up to min_gain"
+            )
 
     return {
         "tuning_digest": tuning_digest,
@@ -840,6 +883,9 @@ class EvalLoopController:
             "holdout_digest": holdout_digest,
             "holdout_history_path": self._resolved_history_path(),
             "harness": self.decl.harness_spec,
+            "experiment_design": (
+                self.decl.design.to_payload() if self.decl.design is not None else None
+            ),
         }
 
     def _reconstruct_state(self) -> dict[str, Any]:
@@ -2991,6 +3037,25 @@ class EvalLoopController:
             decision = "recommend_candidate"
             reason = "meaningful_improvement"
 
+        results_check: dict[str, Any] | None = None
+        if self.decl.design is not None and not identical_configs:
+            metrics = [c.metric for c in self.decl.design.secondary_constraints]
+            results_check = read_results(
+                self.decl.design.to_payload(),
+                gain=comp.gain,
+                min_gain=self.decl.min_gain,
+                n_units=self._holdout_case_count,
+                baseline_secondary=mean_secondary(
+                    base_ho.secondary_by_seed, self.decl.seeds, base_ho.cost, metrics
+                ),
+                candidate_secondary=mean_secondary(
+                    cand_ho.secondary_by_seed, self.decl.seeds, cand_ho.cost, metrics
+                ),
+            )
+            if decision == "recommend_candidate" and not results_check["hypothesis_supported"]:
+                decision = "retain_baseline"
+                reason = str(results_check["failed_check"])
+
         return self.store.append(
             "validation",
             {
@@ -3021,6 +3086,7 @@ class EvalLoopController:
                 "gain": comp.gain,
                 "spread": comp.spread,
                 "meaningful": comp.meaningful,
+                "results_check": results_check,
                 "decision": decision,
                 "reason": reason,
                 "tuning_winner": tuning_winner,

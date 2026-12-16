@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.legacy import with_design
+
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 DATASETS_DIR = PLUGIN_ROOT / "fixtures" / "datasets"
 SCENARIOS_DIR = PLUGIN_ROOT / "fixtures" / "scenarios"
@@ -56,7 +58,7 @@ def _write_experiment(path: Path, holdout_file: str = "holdout.json", history_pa
     }
     if history_path is not None:
         exp["holdout_history_path"] = history_path
-    path.write_text(json.dumps(exp, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(with_design(exp), indent=2), encoding="utf-8")
 
 
 class TestRecordAndCLI(unittest.TestCase):
