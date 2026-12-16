@@ -85,18 +85,23 @@ def _design_check(experiment: str) -> int:
     out: dict = {"experiment_design": design.to_payload()}
     needed = design.sample_size.required_units
     if design.assignment_method == "paired":
+        out["mode"] = "offline"
         units = load_case_units(decl.holdout_dataset_path, design.assignment_unit)
         out["holdout_case_count"] = len(units)
         out["holdout_unit_count"] = len(set(units.values()))
         out["powered"] = out["holdout_unit_count"] >= needed
         out["ready_to_run"] = out["powered"]
     else:
+        # A valid hash design is ready to start collecting live traffic. Power is checked
+        # against the units collected, which only the live system knows.
+        out["mode"] = "live"
         out["powered"] = None
-        out["ready_to_run"] = False
-        out["note"] = (
-            f"Live hash-assigned experiment: collect at least {needed} {design.assignment_unit}s "
-            "in total, route each one with the 'assign' command, and read the result only "
-            "after the planned sample is reached. The offline 'run' command needs method 'paired'."
+        out["ready_to_run"] = True
+        out["required_units"] = needed
+        out["next_step"] = (
+            f"Route each {design.assignment_unit} with the 'assign' command and collect at least "
+            f"{needed} {design.assignment_unit}s in total before reading the result. Check the "
+            "sample ratio mismatch result too. The offline 'run' command needs method 'paired'."
         )
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
     if design.assignment_method == "paired" and not out["powered"]:

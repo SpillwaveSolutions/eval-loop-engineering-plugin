@@ -4,6 +4,17 @@
 
 Breaking: every experiment declaration needs an `experiment_design` block. Declarations and runs from 0.1.x without one are refused (exit code 2), and a 0.1.x run directory cannot be resumed.
 
+### Migrating from 0.1.x
+
+1. Add an `experiment_design` block to each experiment JSON. Copy the one in `fixtures/demo/experiment.json` and replace each value. The README section "Design the experiment first" explains every field.
+2. Write a hypothesis `statement` that names your primary metric and each constrained secondary metric. Add at least one `secondary_constraints` entry; `cost` is always available.
+3. Set `assignment` to `{"unit": "case", "method": "paired"}` for an ordinary offline run. If several holdout cases come from one user or session, use that unit instead and add a `unit_id` to each holdout case.
+4. Fill `sample_size` with the baseline value (and `baseline_std` for a continuous metric) and a `minimum_detectable_effect` no larger than `min_gain`.
+5. Make the harness return `per_case` scores, keyed by every holdout case ID. Without them the controller always retains the baseline.
+6. Run `design --experiment <file>` and continue when it prints `"ready_to_run": true`. If it says the holdout is too small, add holdout cases.
+7. Start each run in a new `--run-dir`. A 0.1.x run directory cannot be resumed, because its declaration has no design. `report` and `normalize` still read 0.1.x records.
+8. Records now carry `schema_version` `"2.0"`. Tools that compare normalized records against a 0.1.x golden file need a new golden file.
+
 - Require a falsifiable hypothesis: treatment, control, expected direction of the single primary metric, and at least one secondary-metric constraint. The statement must name the primary metric and each constrained metric.
 - Require an assignment design: `paired` (every case under both arms with identical seeds) for offline runs, or `hash` by user or session for live experiments.
 - Compute the sample size from the minimum detectable effect, baseline, confidence and power, inflated by `llm_variance_factor` (default 1.5). Refuse a minimum detectable effect larger than `min_gain`, and refuse an underpowered holdout before any trial runs.
@@ -12,6 +23,10 @@ Breaking: every experiment declaration needs an `experiment_design` block. Decla
 - Add `design` (check a design before running) and `assign` (deterministic per-user or per-session assignment with a sample ratio mismatch check) commands, and `eval_loop.design.assign_arm`.
 - `report.md` opens with the declared design and adds a "Reading the Result" section.
 - The demo declares a design, and its expected normalized record is regenerated.
+- `design` reports `mode` (`offline` or `live`). A valid hash design prints `ready_to_run: true` with `required_units` and `next_step`.
+- A proportion metric records no confidence interval, so the report cannot show an interval that disagrees with the sign test. `t_critical` widens its search for extreme confidence levels.
+- A `unit_id` with leading or trailing whitespace is refused.
+- Event records use `schema_version` `"2.0"`.
 
 ## 0.1.1
 

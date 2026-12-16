@@ -16,7 +16,7 @@ from typing import Any, BinaryIO, Iterator
 from .filelock import locked_file
 from .rules import canonical_json
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "2.0"
 
 VALID_EVENT_TYPES = frozenset(
     {

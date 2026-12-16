@@ -174,12 +174,13 @@ def load_declaration(
     base_dir: Path | None = None,
     run_dir: str | Path | None = None,
     *,
-    require_design: bool = True,
+    _require_design_test_only: bool = True,
 ) -> ExperimentDeclaration:
     """Validate and parse an experiment declaration dict.
 
-    ``experiment_design`` (hypothesis, assignment, sample size) is required. Only the
-    legacy mechanics tests pass ``require_design=False``; the CLI and demo never do.
+    ``experiment_design`` (hypothesis, assignment, sample size) is required. The private
+    ``_require_design_test_only=False`` exists only for the pre-0.2.0 mechanics tests in
+    ``tests/legacy.py``; the CLI, the demo and ``load_declaration_file`` never pass it.
     """
     if not isinstance(data, dict):
         raise DeclarationError("Experiment declaration must be a JSON object")
@@ -354,7 +355,7 @@ def load_declaration(
         history_path = None
 
     design: ExperimentDesign | None = None
-    if require_design or data.get("experiment_design") is not None:
+    if _require_design_test_only or data.get("experiment_design") is not None:
         try:
             design = load_design(
                 data.get("experiment_design"),
@@ -502,6 +503,11 @@ def load_case_units(path: str, unit: str) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for case in cases:
         uid = case.get("unit_id")
+        if isinstance(uid, str) and uid != uid.strip():
+            raise PreflightError(
+                f"Manifest {path} case {case.get('id')!r} unit_id {uid!r} has leading or "
+                "trailing whitespace; it would count as a different unit"
+            )
         if not isinstance(uid, str) or not uid.strip():
             raise PreflightError(
                 f"Manifest {path} case {case.get('id')!r} needs a unit_id (the {unit} it belongs "

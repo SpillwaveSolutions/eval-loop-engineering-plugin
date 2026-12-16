@@ -28,7 +28,7 @@ Then check it:
 python3 <launcher> design --experiment path/to/experiment.json
 ```
 
-Continue only when it prints `"ready_to_run": true`. If the holdout is too small, add holdout cases or, with the user's agreement, widen the minimum detectable effect up to `min_gain`. See [Design the experiment first](../../README.md#design-the-experiment-first).
+Continue only when it prints `"ready_to_run": true`. For an offline paired design that also means the holdout is large enough. For a live hash design (`"mode": "live"`) it means the design is valid; collect at least `required_units` users or sessions through `assign` before reading the result. If the holdout is too small, add holdout cases or, with the user's agreement, widen the minimum detectable effect up to `min_gain`. See [Design the experiment first](../../README.md#design-the-experiment-first).
 
 ## Agent boundaries
 

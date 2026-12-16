@@ -480,8 +480,10 @@ def t_two_sided_p(t: float, df: int) -> float:
 def t_critical(confidence: float, df: int) -> float:
     """Two-sided critical value of Student's t, by bisection on ``t_two_sided_p``."""
     alpha = 1.0 - confidence
-    lo, hi = 0.0, 1e3
-    for _ in range(200):
+    lo, hi = 0.0, 1.0
+    while t_two_sided_p(hi, df) > alpha and hi < 1e300:
+        hi *= 2.0
+    for _ in range(400):
         mid = (lo + hi) / 2.0
         if t_two_sided_p(mid, df) > alpha:
             lo = mid
@@ -520,9 +522,11 @@ def paired_test(per_case_deltas: list[float], metric_type: str, confidence: floa
     )
     se = sd / math.sqrt(n) if n > 1 else math.inf
     ci: list[float] | None = None
-    if n > 1:
+    ci_method: str | None = None
+    if n > 1 and metric_type != "proportion":
         tc = t_critical(confidence, n - 1)
         ci = [mean_d - tc * se, mean_d + tc * se]
+        ci_method = "t_interval_on_mean_difference"
     if metric_type == "proportion":
         wins = sum(1 for d in per_case_deltas if d > 0)
         losses = sum(1 for d in per_case_deltas if d < 0)
@@ -547,7 +551,10 @@ def paired_test(per_case_deltas: list[float], metric_type: str, confidence: floa
             "standard_error": se if math.isfinite(se) else None,
             "t": stat,
             "p_value": p_value,
+            # A proportion metric is decided by the sign test, which has no matching interval
+            # on the mean difference, so none is recorded rather than one that could disagree.
             "confidence_interval": ci,
+            "confidence_interval_method": ci_method,
             "statistically_significant": bool(n > 0 and mean_d > 0 and p_value < alpha),
         }
     )

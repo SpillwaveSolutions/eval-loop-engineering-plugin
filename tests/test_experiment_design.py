@@ -411,5 +411,66 @@ class TestReadingResults(unittest.TestCase):
                 EvalLoopController(changed, Advisor.from_file(None), run_dir).run()
 
 
+
+class TestReviewRoundTwo(unittest.TestCase):
+    """Open items from grok-bot/rd-architect's review of cc94307 on #464."""
+
+    def test_valid_hash_design_is_ready_for_live_collection(self) -> None:
+        decl = _demo()
+        decl["experiment_design"]["assignment"] = {
+            "unit": "user",
+            "method": "hash",
+            "salt": "exp-1",
+        }
+        for key in ("tuning_dataset", "holdout_dataset"):
+            decl[key] = str(DEMO_DIR / decl[key])
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = Path(tmp) / "exp.json"
+            exp.write_text(json.dumps(decl), encoding="utf-8")
+            proc = _run_cli("design", "--experiment", str(exp))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["mode"], "live")
+        self.assertTrue(out["ready_to_run"])
+        self.assertIsNone(out["powered"])
+        self.assertEqual(out["required_units"], 8)
+        self.assertIn("assign", out["next_step"])
+
+    def test_offline_design_reports_mode(self) -> None:
+        proc = _run_cli("design", "--experiment", str(DEMO_DIR / "experiment.json"))
+        self.assertEqual(json.loads(proc.stdout)["mode"], "offline")
+
+    def test_proportion_records_no_interval_that_could_contradict_the_sign_test(self) -> None:
+        payload = _load(_design()).to_payload()
+        payload["sample_size"].update({"metric_type": "proportion", "required_units": 4})
+        rc = read_results(
+            payload,
+            per_case_deltas=[1.0] * 60 + [-1.0] * 40 + [0.0] * 300,
+            gain=0.05,
+            min_gain=0.02,
+            baseline_secondary={"latency_ms": 50.0, "cost": 3.0},
+            candidate_secondary={"latency_ms": 50.0, "cost": 3.0},
+        )
+        self.assertIsNone(rc["confidence_interval"])
+        self.assertIsNone(rc["confidence_interval_method"])
+        self.assertEqual((rc["wins"], rc["losses"]), (60, 40))
+
+    def test_t_critical_handles_extreme_confidence(self) -> None:
+        from eval_loop.design import t_critical
+
+        self.assertAlmostEqual(t_critical(0.9999, 1), 6366.197671, delta=0.01)
+
+    def test_unit_id_with_surrounding_whitespace_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = TestAssignment()._user_unit_experiment(tmp, ["u1", "u1 ", "u2", "u3"])
+            proc = _run_cli("design", "--experiment", str(exp))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("whitespace", proc.stderr)
+
+    def test_records_use_schema_version_2(self) -> None:
+        first = (DEMO_DIR / "expected-normalized.jsonl").read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(json.loads(first)["schema_version"], "2.0")
+
+
 if __name__ == "__main__":
     unittest.main()
