@@ -13,6 +13,23 @@ description: >
 
 Drive a user's evaluation harness from a measured tuning baseline to a sealed holdout decision using the shared controller. Every decision must be explainable from the append-only run record alone.
 
+## Start with the design (required)
+
+Before writing levers, wiring a harness, or running anything, write the `experiment_design` block with the user. The controller refuses to run without it. Do these four steps in order and confirm each with the user:
+
+1. **Hypothesis.** One falsifiable sentence that names the treatment, the primary metric and its expected direction, the success threshold, and the secondary metrics that must not degrade. Reject "the new prompt is better". Use the shape: "Replacing X with Y will increase task_success by at least 5% without degrading latency_p95." Fill `treatment`, `control`, `expected_direction`, and `secondary_constraints` (always consider `cost` and latency).
+2. **Assignment.** Offline runs use `method: "paired"`: every case runs under both arms with the same seeds. Use `unit: "case"`, or `"user"`/`"session"` when several cases come from one person or conversation; then give each holdout case a `unit_id`, because power counts distinct units. Make the harness return `per_case` scores so the significance test uses observed outcomes. For a live experiment, assign by `user` or `session` with `method: "hash"` and a salt, and route traffic with `assign`. Never assign per request in a conversational system.
+3. **Primary metric.** Exactly one, set in `primary_metric` now. Do not pick or switch it after seeing results.
+4. **Sample size.** Get the baseline value (and standard deviation for a continuous metric), the minimum detectable effect (no larger than `min_gain`), confidence (default 0.95) and power (default 0.8). Keep `llm_variance_factor` at 1.5 or higher unless the system is deterministic.
+
+Then check it:
+
+```bash
+python3 <launcher> design --experiment path/to/experiment.json
+```
+
+Continue only when it prints `"ready_to_run": true`. For an offline paired design that also means the holdout is large enough. For a live hash design (`"mode": "live"`) it means the design is valid; collect at least `required_units` users or sessions through `assign` before reading the result. If the holdout is too small, add holdout cases or, with the user's agreement, widen the minimum detectable effect up to `min_gain`. See [Design the experiment first](../../README.md#design-the-experiment-first).
+
 ## Agent boundaries
 
 What you may do:
@@ -22,6 +39,8 @@ What you may do:
 - Write or help wire the experiment declaration JSON and harness adapter script.
 
 What you may not do:
+- Run an experiment without an `experiment_design`, or change the hypothesis, primary metric, constraints, or sample size after results are visible.
+- Declare a winner from a significant result alone. Report the `results_check`: power, statistical significance, practical significance against `min_gain`, and every secondary constraint.
 - Assign or modify primary, secondary, or guardrail scores.
 - Increment, reset, or override trial counters, miss streaks, or budget caps.
 - Edit, delete, or reorder earlier lines in `events.jsonl`.
@@ -50,7 +69,7 @@ A healthy installation prints `DEMO MATCH` and exits with code 0. Holdout histor
 
 ## Running an experiment
 
-1. Write the experiment declaration JSON. See [Declare metrics and limits](../../README.md#declare-metrics-and-limits).
+1. Write the experiment declaration JSON, starting with the `experiment_design` above, and pass `design`. See [Declare metrics and limits](../../README.md#declare-metrics-and-limits).
 2. Wire a harness adapter (command or Python callable). See [Write a harness adapter](../../README.md#write-a-harness-adapter).
 3. Prepare an advice file for recorded mode, or omit `--advice` for unavailable mode. See [Write the advice file](../../README.md#write-the-advice-file).
 4. Run the controller:
@@ -78,6 +97,8 @@ The 25% influence rule and gain-sum order are a default suggestion, not a fixed 
 The controller still enforces all hard limits: tuples use only shortlisted values, levers must have at least one eligible setting, caps and cost ceilings stay fixed, and holdout opens once after freeze. Invalid parts of `combination_plan` are declined with reasons while valid parts still apply.
 
 ## Reading the record and report
+
+Read the decision from the `validation` event's `results_check` (or "Reading the Result" in `report.md`). When `hypothesis_supported` is false, say which check failed. A statistically significant gain below `min_gain`, or a gain that raised cost or latency past its constraint, is not a win.
 
 Every run writes three files inside `--run-dir`:
 - `events.jsonl`: the append-only, versioned event stream owned by the controller.

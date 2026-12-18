@@ -29,6 +29,7 @@ class RepeatResult:
     secondary: dict[str, float]
     guardrails: dict[str, float]
     cost: float
+    per_case: dict[str, float] | None = None
 
 
 def validate_repeat_output(
@@ -122,12 +123,30 @@ def validate_repeat_output(
                 charged_cost=cost_val,
             )
 
+    per_case: dict[str, float] | None = None
+    per_case_raw = raw.get("per_case")
+    if per_case_raw is not None:
+        if not isinstance(per_case_raw, dict) or not per_case_raw:
+            raise HarnessError(
+                "Harness 'per_case' must be a non-empty object mapping case ID to score",
+                charged_cost=cost_val,
+            )
+        per_case = {}
+        for cid, val in per_case_raw.items():
+            if not isinstance(cid, str) or not cid or not is_finite_number(val):
+                raise HarnessError(
+                    f"Harness 'per_case' entry {cid!r} must map a case ID to a finite number",
+                    charged_cost=cost_val,
+                )
+            per_case[cid] = float(val)
+
     return RepeatResult(
         seed=seed,
         primary=float(primary),
         secondary=secondary,
         guardrails=guardrails,
         cost=cost_val,
+        per_case=per_case,
     )
 
 

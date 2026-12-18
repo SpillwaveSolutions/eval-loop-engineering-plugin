@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 from eval_loop.advisor import Advisor, ReplanScopeError, validate_combination_replan, validate_lever_replan
-from eval_loop.controller import EvalLoopController, load_declaration
+from tests.legacy import load_declaration
+from eval_loop.controller import EvalLoopController
 from eval_loop.record import read_events
 from fixtures import oracle_harness
 

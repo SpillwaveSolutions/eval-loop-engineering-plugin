@@ -1,5 +1,6 @@
 {
   "description": "SPEC §6 row 7: deterministic scenario for cross-run record normalization diff check.",
+  "emit_per_case": true,
   "default": {
     "primary": 100.0,
     "secondary": {"latency_ms": 35.0},

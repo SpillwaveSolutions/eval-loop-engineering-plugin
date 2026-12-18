@@ -12,11 +12,11 @@ from pathlib import Path
 
 import eval_loop
 from eval_loop.advisor import Advisor
+from tests.legacy import load_declaration
 from eval_loop.controller import (
     DeclarationError,
     EvalLoopController,
     _load_dataset_manifest,
-    load_declaration,
 )
 from eval_loop.harness import HarnessAdapter, HarnessError
 from eval_loop.record import normalize_events, read_events
@@ -359,7 +359,7 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIn("timed out", str(ctx.exception).lower())
 
     def test_l4_package_version_matches_manifests(self) -> None:
-        self.assertEqual(eval_loop.__version__, "0.1.1")
+        self.assertEqual(eval_loop.__version__, "0.2.0")
 
 
 if __name__ == "__main__":

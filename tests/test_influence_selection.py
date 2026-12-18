@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 
 from eval_loop.advisor import Advisor
-from eval_loop.controller import DeclarationError, EvalLoopController, load_declaration
+from tests.legacy import load_declaration
+from eval_loop.controller import DeclarationError, EvalLoopController
 from eval_loop.record import format_normalized_jsonl, read_events
 from eval_loop.rules import ShortlistEntry, generate_combination_tuples
 from fixtures import oracle_harness

@@ -7,11 +7,11 @@ import unittest
 from pathlib import Path
 
 from eval_loop.advisor import Advisor
+from tests.legacy import load_declaration
 from eval_loop.controller import (
     EvalLoopController,
     HoldoutAlreadyOpenedError,
     PreflightError,
-    load_declaration,
 )
 from eval_loop.record import read_events
 from fixtures import oracle_harness

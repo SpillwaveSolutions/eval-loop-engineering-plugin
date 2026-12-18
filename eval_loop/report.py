@@ -166,6 +166,18 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
                 limitations.append(f"Loop {lid} stopped early or was skipped ({reason}).")
         elif fallback:
             limitations.append(f"Loop {lid} fallback ({reason}): {fallback}.")
+    design = decl.get("experiment_design")
+    if design:
+        limitations.append(
+            "Holdout significance uses observed paired differences, one per experimental unit "
+            "(seeds averaged, cases averaged within a user or session): the exact sign test for "
+            "a proportion metric and the paired t-test for a continuous one."
+        )
+    elif decl:
+        limitations.append(
+            "No experiment_design was recorded, so no hypothesis, sample size, or secondary-metric "
+            "check backs this decision."
+        )
     if any(p.get("council_mode") == "unavailable" for p in plans):
         limitations.append(
             "Tech Council advice was unavailable for one or more planning steps; local plan was used."
@@ -190,6 +202,8 @@ def build_report_data(events: list[dict[str, Any]]) -> dict[str, Any]:
             "scorer_revision": decl.get("scorer_revision"),
             "harness_revision": decl.get("harness_revision"),
         },
+        "experiment_design": design or None,
+        "results_check": validation.get("results_check"),
         "metric": {
             "primary_metric": decl.get("primary_metric"),
             "min_gain": decl.get("min_gain"),
@@ -307,6 +321,41 @@ def render_report_markdown(data: dict[str, Any]) -> str:
     )
     lines.append("")
 
+    design = data.get("experiment_design")
+    lines.append("## Experiment Design (declared before running)")
+    if design:
+        hyp = design["hypothesis"]
+        asg = design["assignment"]
+        ss = design["sample_size"]
+        pm = (data.get("metric") or {}).get("primary_metric") or {}
+        lines.append(f"- **Hypothesis**: {hyp['statement']}")
+        lines.append(f"- **Treatment**: {hyp['treatment']}")
+        lines.append(f"- **Control**: {hyp['control']}")
+        lines.append(
+            f"- **Primary metric**: `{pm.get('name')}` ({pm.get('direction')}), expected to "
+            f"{hyp['expected_direction']}"
+        )
+        for c in hyp["secondary_constraints"]:
+            limits = []
+            if c.get("max_relative_degradation") is not None:
+                limits.append(f"{c['max_relative_degradation']:.0%} relative")
+            if c.get("max_absolute_degradation") is not None:
+                limits.append(f"{c['max_absolute_degradation']} absolute")
+            lines.append(
+                f"- **Secondary constraint**: `{c['metric']}` ({c['better']} is better) may "
+                f"degrade at most {' and '.join(limits)}"
+            )
+        lines.append(f"- **Assignment**: {asg['method']} by {asg['unit']}")
+        lines.append(
+            f"- **Sample size**: {ss['required_units']} units needed "
+            f"({ss['required_n_per_arm']} per arm) to detect {ss['minimum_detectable_effect']} at "
+            f"{ss['confidence']:.0%} confidence and {ss['power']:.0%} power, LLM variance factor "
+            f"{ss['llm_variance_factor']}"
+        )
+    else:
+        lines.append("- None recorded.")
+    lines.append("")
+
     # Tuning baseline
     tb = data["tuning_baseline"]
     lines.append("## Tuning Baseline")
@@ -377,6 +426,32 @@ def render_report_markdown(data: dict[str, Any]) -> str:
     lines.append(f"- Prior use status: `{hv.get('prior_use_status')}` (exploratory={hv.get('exploratory')})")
     lines.append(f"- Final decision: `{hv.get('decision')}` ({hv.get('reason')})")
     lines.append("")
+
+    rc = data.get("results_check")
+    if rc:
+        lines.append("## Reading the Result")
+        lines.append(f"- Hypothesis supported: `{rc['hypothesis_supported']}`")
+        if rc.get("failed_check"):
+            lines.append(f"- Failed check: {rc['failed_check']}")
+        lines.append(
+            f"- Powered: `{rc['powered']}` ({rc['n_units']} units, {rc['required_units']} required)"
+        )
+        ci = rc.get("confidence_interval") or [None, None]
+        lines.append(
+            f"- Statistically significant: `{rc['statistically_significant']}` "
+            f"({rc.get('test')}, p={rc.get('p_value')}, mean difference "
+            f"{rc.get('mean_difference')}, {rc['confidence']:.0%} CI [{ci[0]}, {ci[1]}])"
+        )
+        lines.append(
+            f"- Practically significant: `{rc['practically_significant']}` "
+            f"(gain must be at least min_gain {rc['min_gain']})"
+        )
+        for row in rc.get("secondary_checks", []):
+            lines.append(
+                f"- Secondary `{row['metric']}`: {row['status']} "
+                f"(baseline {row['baseline']}, candidate {row['candidate']})"
+            )
+        lines.append("")
 
     # Limitations
     lines.append("## Limitations")

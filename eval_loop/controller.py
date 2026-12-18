@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +19,7 @@ from .advisor import (
     validate_combination_replan,
     validate_lever_replan,
 )
+from .design import DesignError, ExperimentDesign, load_design, mean_secondary, read_results
 from .filelock import lock_kind, locked_file
 from .harness import HarnessAdapter, HarnessError, RepeatResult
 from .record import EventStore, sha256_canonical, sha256_text, utc_now_iso
@@ -40,6 +41,7 @@ from .rules import (
     is_excluded_config,
     is_finite_number,
     iter_planned_combination_tuples,
+    oriented_delta,
     oriented_mean,
     paired_deltas,
     rank_shortlist,
@@ -74,6 +76,7 @@ _DECLARATION_DIGEST_KEYS = (
     "holdout_digest",
     "holdout_history_path",
     "harness",
+    "experiment_design",
 )
 
 
@@ -122,6 +125,7 @@ class ExperimentDeclaration:
     scorer_revision: str
     harness_revision: str
     combination_min_influence_share: float = 0.25
+    design: ExperimentDesign | None = None
 
 
 @dataclass
@@ -137,6 +141,7 @@ class Measurement:
     oriented_mean_primary: float
     cost: float
     trial_ordinal: int = 0
+    per_case_by_seed: dict[int, dict[str, float] | None] = field(default_factory=dict)
 
 
 def _resolve_path(raw: str, base_dir: Path | None) -> str:
@@ -168,8 +173,15 @@ def load_declaration(
     data: dict[str, Any],
     base_dir: Path | None = None,
     run_dir: str | Path | None = None,
+    *,
+    _require_design_test_only: bool = True,
 ) -> ExperimentDeclaration:
-    """Validate and parse an experiment declaration dict."""
+    """Validate and parse an experiment declaration dict.
+
+    ``experiment_design`` (hypothesis, assignment, sample size) is required. The private
+    ``_require_design_test_only=False`` exists only for the pre-0.2.0 mechanics tests in
+    ``tests/legacy.py``; the CLI, the demo and ``load_declaration_file`` never pass it.
+    """
     if not isinstance(data, dict):
         raise DeclarationError("Experiment declaration must be a JSON object")
 
@@ -342,6 +354,19 @@ def load_declaration(
     else:
         history_path = None
 
+    design: ExperimentDesign | None = None
+    if _require_design_test_only or data.get("experiment_design") is not None:
+        try:
+            design = load_design(
+                data.get("experiment_design"),
+                primary_metric_name=pm_name,
+                primary_direction=direction,
+                min_gain=min_gain_f,
+                secondary_metrics=list(secondary_raw),
+            )
+        except DesignError as exc:
+            raise DeclarationError(str(exc)) from exc
+
     return ExperimentDeclaration(
         experiment_id=str(data.get("experiment_id", "eval-loop-experiment")),
         primary_metric_name=pm_name,
@@ -366,6 +391,7 @@ def load_declaration(
         harness_spec=dict(harness_spec),
         scorer_revision=data["scorer_revision"],
         harness_revision=data["harness_revision"],
+        design=design,
     )
 
 
@@ -407,6 +433,7 @@ def _load_dataset_manifest(path: str) -> tuple[list[tuple[str, str]], str]:
         raise PreflightError(f"Dataset manifest {p} must contain at least one case")
 
     entries: list[tuple[str, str]] = []
+    unit_ids: dict[str, str] = {}
     seen_ids: set[str] = set()
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
@@ -443,11 +470,51 @@ def _load_dataset_manifest(path: str) -> tuple[list[tuple[str, str]], str]:
             raise PreflightError(
                 f"Manifest {p} case {cid!r} must provide either 'content' or 'sha256'"
             )
+        if "unit_id" in case and (
+            not isinstance(case["unit_id"], str) or not case["unit_id"].strip()
+        ):
+            raise PreflightError(f"Manifest {p} case {cid!r} unit_id must be a non-empty string")
+        if isinstance(case.get("unit_id"), str):
+            unit_ids[cid] = case["unit_id"]
         entries.append((cid, chash))
 
-    canonical_cases = [{"id": cid, "sha256": chash} for cid, chash in sorted(entries)]
+    # A case's unit_id (user or session) joins the digest only when present, so manifests
+    # without unit IDs keep their 0.1.x digests.
+    canonical_cases = [
+        {"id": cid, "sha256": chash, **({"unit_id": unit_ids[cid]} if cid in unit_ids else {})}
+        for cid, chash in sorted(entries)
+    ]
     digest = sha256_canonical(canonical_cases)
     return entries, digest
+
+
+def load_case_units(path: str, unit: str) -> dict[str, str]:
+    """Map each case ID to its experimental unit.
+
+    For unit 'case' every case is its own unit. For 'user' or 'session' every case must
+    carry a ``unit_id``, and cases with the same ``unit_id`` form one unit: four cases from
+    one user are one user, not four.
+    """
+    entries, _ = _load_dataset_manifest(path)
+    if unit == "case":
+        return {cid: cid for cid, _ in entries}
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    cases = raw["cases"] if isinstance(raw, dict) else raw
+    mapping: dict[str, str] = {}
+    for case in cases:
+        uid = case.get("unit_id")
+        if isinstance(uid, str) and uid != uid.strip():
+            raise PreflightError(
+                f"Manifest {path} case {case.get('id')!r} unit_id {uid!r} has leading or "
+                "trailing whitespace; it would count as a different unit"
+            )
+        if not isinstance(uid, str) or not uid.strip():
+            raise PreflightError(
+                f"Manifest {path} case {case.get('id')!r} needs a unit_id (the {unit} it belongs "
+                f"to) because the design counts {unit}s, not cases"
+            )
+        mapping[case["id"]] = uid
+    return mapping
 
 
 def run_preflight(decl: ExperimentDeclaration) -> dict[str, Any]:
@@ -470,6 +537,29 @@ def run_preflight(decl: ExperimentDeclaration) -> dict[str, Any]:
         raise PreflightError(
             f"Tuning/holdout overlap detected by canonical content hash: {hash_overlap}"
         )
+
+    design = decl.design
+    if design is not None:
+        if design.assignment_method != "paired":
+            raise PreflightError(
+                "The controller runs offline paired comparisons: every holdout case is scored "
+                "under both treatment and control with identical seeds. Use assignment.method "
+                "'paired' here, and the 'assign' command to route users or sessions in a live "
+                "hash-assigned experiment"
+            )
+        needed = design.sample_size.required_units
+        units = load_case_units(decl.holdout_dataset_path, design.assignment_unit)
+        n_units = len(set(units.values()))
+        if n_units < needed:
+            raise PreflightError(
+                f"Underpowered experiment: the holdout has {n_units} distinct "
+                f"{design.assignment_unit}s ({len(holdout_entries)} cases) but the "
+                f"design needs at least {needed} to detect a "
+                f"{design.sample_size.minimum_detectable_effect} change at "
+                f"{design.sample_size.confidence:.0%} confidence and {design.sample_size.power:.0%} "
+                f"power (LLM variance factor {design.sample_size.llm_variance_factor}). Add "
+                "holdout cases or widen the minimum detectable effect up to min_gain"
+            )
 
     return {
         "tuning_digest": tuning_digest,
@@ -770,6 +860,7 @@ class EvalLoopController:
             oriented_mean_primary=o_mean,
             cost=total_cost,
             trial_ordinal=trial_ordinal,
+            per_case_by_seed={r.seed: r.per_case for r in repeats},
         )
 
     def dispatch_tuning_trial(self, config: dict[str, Any]) -> Measurement:
@@ -840,6 +931,9 @@ class EvalLoopController:
             "holdout_digest": holdout_digest,
             "holdout_history_path": self._resolved_history_path(),
             "harness": self.decl.harness_spec,
+            "experiment_design": (
+                self.decl.design.to_payload() if self.decl.design is not None else None
+            ),
         }
 
     def _reconstruct_state(self) -> dict[str, Any]:
@@ -2900,6 +2994,48 @@ class EvalLoopController:
         self.store.append("replan", replan_payload)
         return new_cands
 
+    def _holdout_per_case_deltas(
+        self, base_ho: Measurement, cand_ho: Measurement
+    ) -> tuple[list[float] | None, str | None]:
+        """Oriented treatment-minus-control difference per experimental unit.
+
+        Each case's difference is averaged over seeds, then cases are averaged within their
+        unit (the case itself, or its user or session).
+        """
+        assert self.decl.design is not None
+        try:
+            units = load_case_units(
+                self.decl.holdout_dataset_path, self.decl.design.assignment_unit
+            )
+        except PreflightError as exc:
+            return None, str(exc)
+        case_ids = sorted(units)
+        expected = set(case_ids)
+        for label, meas in (("control", base_ho), ("treatment", cand_ho)):
+            for seed in self.decl.seeds:
+                per_case = meas.per_case_by_seed.get(seed)
+                if per_case is None:
+                    return None, f"{label} seed {seed} has no per_case scores"
+                if set(per_case) != expected:
+                    return None, (
+                        f"{label} seed {seed} per_case IDs do not match the holdout case IDs"
+                    )
+        by_unit: dict[str, list[float]] = {}
+        for cid in case_ids:
+            per_seed = [
+                oriented_delta(
+                    cand_ho.per_case_by_seed[s][cid],
+                    base_ho.per_case_by_seed[s][cid],
+                    self.decl.direction,
+                )
+                for s in self.decl.seeds
+            ]
+            by_unit.setdefault(units[cid], []).append(sum(per_seed) / len(per_seed))
+        # One observation per experimental unit: cases from the same user or session are
+        # averaged so they are not counted as independent evidence.
+        deltas = [sum(v) / len(v) for _, v in sorted(by_unit.items())]
+        return deltas, None
+
     def _run_holdout_validation(
         self,
         *,
@@ -2991,6 +3127,27 @@ class EvalLoopController:
             decision = "recommend_candidate"
             reason = "meaningful_improvement"
 
+        results_check: dict[str, Any] | None = None
+        if self.decl.design is not None and not identical_configs:
+            metrics = [c.metric for c in self.decl.design.secondary_constraints]
+            per_case_deltas, per_case_problem = self._holdout_per_case_deltas(base_ho, cand_ho)
+            results_check = read_results(
+                self.decl.design.to_payload(),
+                per_case_deltas=per_case_deltas,
+                per_case_problem=per_case_problem,
+                gain=comp.gain,
+                min_gain=self.decl.min_gain,
+                baseline_secondary=mean_secondary(
+                    base_ho.secondary_by_seed, self.decl.seeds, base_ho.cost, metrics
+                ),
+                candidate_secondary=mean_secondary(
+                    cand_ho.secondary_by_seed, self.decl.seeds, cand_ho.cost, metrics
+                ),
+            )
+            if decision == "recommend_candidate" and not results_check["hypothesis_supported"]:
+                decision = "retain_baseline"
+                reason = str(results_check["failed_check"])
+
         return self.store.append(
             "validation",
             {
@@ -3021,6 +3178,7 @@ class EvalLoopController:
                 "gain": comp.gain,
                 "spread": comp.spread,
                 "meaningful": comp.meaningful,
+                "results_check": results_check,
                 "decision": decision,
                 "reason": reason,
                 "tuning_winner": tuning_winner,

@@ -2,6 +2,8 @@
 
 ## What the plugin does
 
+Every experiment starts with a design: a falsifiable hypothesis, a single primary metric chosen before anything runs, consistent treatment and control assignment, and a sample size computed from the effect you need to detect. The controller refuses to run without one. See [Design the experiment first](#design-the-experiment-first).
+
 `eval-loop-engineering` takes an evaluation harness from a measured baseline to a holdout-tested decision using one shared controller and one portable skill across Claude Code, Codex, and Grok Build. The controller runs the harness, checks guardrails, tunes one lever at a time, shortlists eligible settings, searches shortlisted combinations, enforces trial and cost caps, records Tech Council advice on pauses, freezes one candidate, and validates once on a sealed holdout. Every decision can be explained and regenerated from the append-only `events.jsonl` record alone.
 
 ## Install
@@ -36,7 +38,7 @@ Grok Build loads `.claude-plugin/` with no extra setup. `.grok-plugin/marketplac
 
 ## Tested hosts
 
-Acceptance runs on 2026-12-09 on macOS verified all three hosts against `fixtures/demo/expected-normalized.jsonl`:
+Acceptance runs on 2026-12-09 on macOS verified all three hosts against the 0.1.x `fixtures/demo/expected-normalized.jsonl`. Version 0.2.0 changes the demo record (it now declares a design), so these host checks need a rerun on 0.2.0:
 
 | Host | Version | Install source | Result |
 | --- | --- | --- | --- |
@@ -94,6 +96,89 @@ python3 scripts/eval_loop.py demo --run-dir runs/demo-local/run
 ```
 
 Holdout history for the demo is stored in the parent of `--run-dir` (`holdout-history.jsonl`). Use a fresh parent directory to verify a fresh holdout.
+
+## Design the experiment first
+
+An experiment without a design can be read as a win whatever happens. If you look at enough metrics after the fact, one of them will have moved the right way. Write these four parts down before anything runs. The controller refuses to run without them (exit code 2), and it records them in the `declaration` event so the decision can be checked against them later.
+
+| Component | What it requires | What goes wrong when it is missing |
+| --- | --- | --- |
+| Hypothesis | A specific, falsifiable statement naming the treatment, the expected direction of the primary metric, and limits on secondary metrics. | Any result can be read as a win. |
+| Treatment and control assignment | Random assignment, consistent for a given user or session. | The groups are not comparable, and an apparent win may come from the inputs each group happened to get. |
+| Primary metric | One metric, chosen before the experiment runs. | Choosing it after seeing results is outcome-shopping, and the experiment becomes a weak retrospective correlation. |
+| Sample size | Computed from the minimum detectable effect, the baseline value, the confidence level and power. LLM outputs vary more than deterministic code, so the size is inflated. | An underpowered experiment cannot tell a real effect from noise. |
+
+"The new prompt is better" fails: it names no treatment, metric, threshold, or constraint. A usable hypothesis reads like this: "Replacing the instruction to summarize with an instruction to extract the three most important action items will increase task_success by at least 5% without degrading latency_p95."
+
+Add an `experiment_design` block to the declaration. The demo's block:
+
+```json
+"experiment_design": {
+  "hypothesis": {
+    "statement": "Moving levers A and B off their baseline settings will increase accuracy_score by at least 2.0 points on the holdout without raising latency_ms by more than 5% or cost by more than 10%.",
+    "treatment": "Best frozen A and B settings found during tuning",
+    "control": "Baseline settings A0 and B0",
+    "expected_direction": "increase",
+    "secondary_constraints": [
+      {"metric": "latency_ms", "better": "lower", "max_relative_degradation": 0.05},
+      {"metric": "cost", "better": "lower", "max_relative_degradation": 0.10}
+    ]
+  },
+  "assignment": {"unit": "case", "method": "paired"},
+  "sample_size": {
+    "metric_type": "continuous",
+    "baseline_value": 100.0,
+    "baseline_std": 0.8,
+    "minimum_detectable_effect": 2.0,
+    "confidence": 0.95,
+    "power": 0.8,
+    "llm_variance_factor": 1.5
+  }
+}
+```
+
+The controller enforces these rules:
+
+- **Hypothesis.** `statement`, `treatment` and `control` are required, and treatment and control must differ. The statement must name the primary metric and every constrained secondary metric. `expected_direction` (`increase` or `decrease`) must agree with `primary_metric.direction`. `secondary_constraints` must name at least one metric: `cost` (the harness cost of an evaluation) or a metric listed in `secondary_metrics`. Each constraint gives `better` (`lower` or `higher`) and `max_relative_degradation` (a fraction, `0.1` = 10%), `max_absolute_degradation` (metric units), or both.
+- **Primary metric.** `primary_metric` names one metric. It is pinned in the declaration and cannot change on resume, and neither can the design.
+- **Assignment.** `method` is `paired` or `hash`. In a `paired` design every holdout case runs under both treatment and control with identical seeds, so input mix cannot differ between arms. The offline `run` command uses `paired`. With `unit: "case"` each case is one unit. With `unit: "user"` or `"session"`, every holdout case needs a `unit_id` naming its user or session; power counts distinct `unit_id`s, and cases from one unit are averaged into one observation, so four cases from one user count as one user. A `unit_id` joins the holdout digest only when present. A `hash` design is for a live experiment: `unit` must be `user` or `session` so a person or conversation always sees the same arm, and `salt` is required. Route units with the `assign` command below. `treatment_share` defaults to `0.5`.
+- **Sample size.** `metric_type` is `proportion` (`baseline_value` strictly between 0 and 1, on the harness's scale) or `continuous` (`baseline_std` required). The per-arm size is the standard two-sided two-sample formula, multiplied by `llm_variance_factor` (default `1.5`, at least `1`). `minimum_detectable_effect` cannot exceed `min_gain`, or the experiment could not detect the smallest gain you would ship. A paired design needs that many units in the holdout: cases for `unit: "case"`, or distinct `unit_id`s for `user` or `session`. A hash design needs the per-arm size divided by the smaller arm's share. Preflight refuses an underpowered holdout before any trial runs.
+
+Report per-case scores on the holdout so the test can use observed outcomes. Add `per_case` to the harness output, mapping every case ID in the dataset to that case's primary score for this seed:
+
+```json
+{"primary": 0.71, "per_case": {"case-001": 1.0, "case-002": 0.0}, "secondary": {"latency_ms": 48.0}, "guardrails": {"error_rate": 0.01}, "cost": 1.0}
+```
+
+`per_case` is optional during tuning. On the holdout, missing scores or IDs that do not match the holdout manifest block a win with reason `per-case scores not reported`.
+
+Check a design before running:
+
+```bash
+python3 scripts/eval_loop.py design --experiment path/to/experiment.json
+```
+
+It prints the computed sample size, `mode`, and `ready_to_run`, and exits 2 when the design is invalid or the holdout is too small. For an offline paired design (`"mode": "offline"`), `ready_to_run: true` means the holdout has enough units. For a live hash design (`"mode": "live"`), it means the design is valid; `required_units` and `next_step` say how many users or sessions to collect before reading the result.
+
+Assign users or sessions in a live experiment. The same salt and ID always return the same arm. The output also includes a sample ratio mismatch check. A mismatch means assignment or logging is broken, and the result should not be read.
+
+```bash
+python3 scripts/eval_loop.py assign --salt exp-2026-12-prompt --unit-id user-123 --unit-id user-456
+python3 scripts/eval_loop.py assign --salt exp-2026-12-prompt --ids-file users.txt --treatment-share 0.5
+```
+
+In Python, use `eval_loop.design.assign_arm(unit_id, salt, treatment_share)`.
+
+### Reading results without overclaiming
+
+Statistical significance means the result is unlikely to be chance at this sample size. Whether it is large enough to matter is a separate question. After the holdout comparison the controller writes `results_check` on the `validation` event and a "Reading the Result" section in `report.md`. It recommends the candidate only when all of these hold:
+
+1. **Powered.** The holdout has at least the planned number of units.
+2. **Statistically significant.** The observed paired differences clear a two-sided test at the declared confidence. The controller takes each holdout case's treatment-minus-control difference (averaged over seeds), averages cases within each unit, and tests one difference per unit: the exact sign test (exact McNemar for 0/1 outcomes) for a `proportion` metric, and the paired t-test for a `continuous` one. The planned variance is used only for sizing. The record shows the test, p value and mean difference. A continuous metric also records a t interval on the mean difference. A proportion metric records wins and losses instead, because no interval on the mean difference matches the sign test. This needs per-case scores from the harness (see below); without them the win is blocked.
+3. **Practically significant.** The gain is at least `min_gain`, the smallest change worth the cost of shipping and maintaining the new version.
+4. **No secondary metric degraded.** Every constraint holds on the holdout. A prompt that lifts task success but raises cost 30% is not a win if the budget says otherwise. A constrained metric the harness did not report blocks the win too.
+
+The existing guardrail, `gain > spread`, and previously-seen holdout rules still apply first. When a check fails, the decision is `retain_baseline` and `reason` names the check, for example `secondary metric degraded: cost`.
 
 ## Declare metrics and limits
 
@@ -159,6 +244,7 @@ Field reference and defaults:
 
 | Field | Required | Default | Meaning |
 | --- | --- | --- | --- |
+| `experiment_design` | Yes | None | Hypothesis, assignment, and sample size. See [Design the experiment first](#design-the-experiment-first). |
 | `experiment_id` | No | `"eval-loop-experiment"` | Label recorded in events and reports. |
 | `primary_metric` | Yes | None | Object with `name` (string) and `direction` (`"maximize"` or `"minimize"`). |
 | `min_gain` | Yes | None | Positive finite threshold in primary metric units. |
@@ -428,11 +514,13 @@ How to read this event: on a fresh holdout, the frozen candidate scored `117.0` 
 - **Replanning scope**: A lever-loop replan may only change untried values or their order for that lever. A combination-loop replan may only reorder or select untried shortlisted tuples over the included levers (excluded weak levers stay at baseline). Changing baseline, levers, metrics, guardrails, seeds, scorer, data, or caps is rejected.
 - **Freeze**: After tuning stops, the controller freezes the promoted combination incumbent (or baseline if no combination promoted) before opening the holdout.
 - **Holdout**: Preflight verifies tuning and holdout manifests are disjoint by case ID and canonical content hash. The controller verifies the pinned holdout digest when opening, scores baseline and frozen candidate on identical seeds and scorer pins, and forbids further tuning afterward.
+- **Results check**: With an `experiment_design`, a holdout win also needs the planned sample size, statistical significance, `gain >= min_gain`, and no violated secondary constraint. Otherwise the decision is `retain_baseline` and the reason names the failed check.
 - **Previously seen**: The controller logs every opened holdout digest in `holdout-history.jsonl`. Reusing a digest marks the run `previously_seen` and `exploratory`, retaining baseline instead of recommending the candidate.
 
 ## Limitations
 
-- The `gain >= min_gain` and `gain > spread` rule is a conservative, reproducible noise screen. It is not a statistical significance test.
+- During tuning, the `gain >= min_gain` and `gain > spread` rule is a conservative, reproducible noise screen, not a significance test. The holdout decision adds the significance and secondary-metric checks in [Reading results without overclaiming](#reading-results-without-overclaiming).
+- The holdout test treats units as independent. Cases that share a user or session are averaged into one unit only when the design declares that unit and the manifest gives `unit_id`s.
 - This repository contains synthetic datasets and synthetic expected results only.
 - Keep real datasets and generated runs in `runs/` or a private path outside the repository. Both `runs/` and `.eval-loop/` are listed in `.gitignore`.
 - Holdout prior-use checks cover only the configured local history file. Independent or missing history files cannot prove first use across machines.

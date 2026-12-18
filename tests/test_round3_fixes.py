@@ -12,7 +12,8 @@ from unittest import mock
 
 from eval_loop import controller as controller_mod
 from eval_loop.advisor import Advisor, DeclarationError
-from eval_loop.controller import EvalLoopController, load_declaration, load_declaration_file
+from tests.legacy import load_declaration
+from eval_loop.controller import EvalLoopController, load_declaration_file
 from eval_loop.harness import HarnessError, validate_repeat_output
 from eval_loop.record import read_events
 from eval_loop.rules import (
